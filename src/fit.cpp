@@ -4,6 +4,7 @@
  * optimizer state.
  * @author Watson
  */
+#include "inference/historical.hpp"
 #include "inference/solver.hpp"
 #include <concepts>
 
@@ -64,6 +65,9 @@ Result<Fit<C>> fit(Eigen::Ref<const MatrixXd> x, const FitOptions &options,
 
 Result<GaussianFit> fit_vdp(Eigen::Ref<const MatrixXd> x,
                             const FitOptions &options, FitInputs inputs) {
+  if (options.arithmetic == Arithmetic::historical_vdp)
+    return fit<detail::HistoricalSticks, detail::HistoricalGaussian>(
+        x, options, inputs, "fit_vdp");
   return fit<StickBreak, GaussWish>(x, options, inputs, "fit_vdp");
 }
 Result<GaussianFit> fit_bgmm(Eigen::Ref<const MatrixXd> x,

@@ -2,7 +2,7 @@
 # @brief Build the C++23 numerical library, its optional tools and the installed package.
 # @author Watson
 cmake_minimum_required(VERSION 3.25)
-project(vctk VERSION 0.3.0 DESCRIPTION "Variational Bayesian clustering" LANGUAGES CXX)
+project(vctk VERSION 0.3.1 DESCRIPTION "Variational Bayesian clustering" LANGUAGES CXX)
 
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
@@ -49,8 +49,13 @@ function(vctk_project_options target)
 endfunction()
 
 add_library(vctk STATIC
-  src/cluster.cpp src/comutils.cpp src/distributions.cpp src/fit.cpp
+  src/cluster.cpp src/comutils.cpp src/distributions.cpp src/fit.cpp src/historical.cpp
   src/merge.cpp src/model.cpp src/online.cpp src/probutils.cpp src/vctk_c.cpp)
+# Match the archived Apple Clang expression-level contraction only in the
+# private replay kernels. All other sources retain the strict FP settings.
+if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+  set_source_files_properties(src/historical.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=on")
+endif()
 add_library(vctk::vctk ALIAS vctk)
 vctk_project_options(vctk)
 set_target_properties(vctk PROPERTIES POSITION_INDEPENDENT_CODE ON)
@@ -106,7 +111,7 @@ if(VCTK_BUILD_TESTS)
     set_tests_properties(${name}_sanity PROPERTIES ENVIRONMENT "OMP_NUM_THREADS=2" TIMEOUT 60)
   endfunction()
 
-  foreach(suite IN ITEMS comutils probutils distributions merge regression model fit online uncertainty)
+  foreach(suite IN ITEMS comutils probutils distributions merge regression model fit historical online uncertainty)
     vctk_test(${suite} ${suite})
   endforeach()
   vctk_test(algorithms vctk)

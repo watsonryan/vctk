@@ -88,6 +88,8 @@ public:
   [[nodiscard]] double fenergy() const override;
 
 protected:
+  /// @brief Use prefix subtraction only for archived VDP arithmetic.
+  void update_sticks(const Eigen::ArrayXd &counts, bool historical);
   // prior
   double alpha1_p_{ALPHA1PRIOR}; ///< Prior beta shape for allocated mass.
   double alpha2_p_{ALPHA2PRIOR}; ///< Prior beta shape for remaining mass.
