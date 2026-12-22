@@ -42,6 +42,8 @@ void validate_opts(const VbemOptions &opts) {
     throw std::invalid_argument("zero_cutoff must be finite and > 0");
   if (opts.split_refine_iters < 1)
     throw std::invalid_argument("split_refine_iters must be >= 1");
+  if (opts.split_evaluate_iters < 1)
+    throw std::invalid_argument("split_evaluate_iters must be >= 1");
   if (opts.n_threads < 0)
     throw std::invalid_argument("n_threads must be >= 0");
   if (opts.min_split_cluster_obs < 2)
@@ -439,7 +441,7 @@ bool split_greedy(Eigen::Ref<const MatrixXd> X, const W &weights,
       double fsplit = std::numeric_limits<double>::infinity();
       if (auto vbem_failure =
               vbem_status<W, C>(X, qZaug, wsplit, csplit, clusterprior, opts,
-                                /*max_iters=*/1, omp_threads, algorithm_name,
+                                opts.split_evaluate_iters, omp_threads, algorithm_name,
                                 outer_iter, fsplit)) {
         failure = InternalFailure{
             ErrorCode::SplitFailure,

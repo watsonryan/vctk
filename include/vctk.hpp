@@ -100,6 +100,9 @@ struct VbemOptions {
   // Optional structured error telemetry callback.
   // Exceptions from this callback are swallowed.
   std::function<void(const ErrorContext &)> error_callback{};
+  // VBEM iteration cap on the complete dataset when evaluating a proposed
+  // split. Independent of the subset refinement and outer fit limits.
+  int split_evaluate_iters{1};
 };
 
 // Exception contract:

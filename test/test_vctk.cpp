@@ -201,6 +201,31 @@ void test_partial_pruning_preserves_probabilities() {
   assert(std::abs(weights.getNk().sum() - X.rows()) < 1e-8);
 }
 
+// The first full-data update falls short of accepting this split. The
+// second succeeds with the same two local refinement passes.
+void test_split_evaluation_schedule() {
+  MatrixXd X(21, 1);
+  for (int i = 0; i < 21; ++i)
+    X(i, 0) = (i < 14 ? -1.3 : 1.3) + .25 * (i % 7 - 3);
+
+  vctk::VbemOptions opts;
+  opts.deterministic = true;
+  opts.max_clusters = 2;
+  opts.split_refine_iters = 2;
+  const auto fit = [&] {
+    distributions::StickBreak weights;
+    std::vector<distributions::GaussWish> clusters;
+    MatrixXd qZ;
+    const double f =
+        vctk::learnVDP(X, qZ, weights, clusters, vctk::PRIORVAL, opts);
+    assert_common(qZ, weights, clusters.size(), f);
+    return clusters.size();
+  };
+  assert(fit() == 1);
+  opts.split_evaluate_iters = 2;
+  assert(fit() == 2);
+}
+
 void test_invalid_fit_controls() {
   const auto X = make_gauss_data();
   distributions::StickBreak weights;
@@ -229,6 +254,14 @@ void test_invalid_fit_controls() {
     }
     reject({}, value);
   }
+  vctk::VbemOptions opts;
+  opts.split_evaluate_iters = 0;
+  try {
+    (void)vctk::learnVDP(X, qZ, weights, clusters, vctk::PRIORVAL, opts);
+  } catch (const std::invalid_argument &) {
+    return;
+  }
+  throw std::logic_error("accepted zero split evaluation iterations");
 }
 
 void test_empty_sparse_update() {
@@ -431,6 +464,7 @@ void test_strong_exception_guarantee_on_callback_throw() {
 } // namespace
 
 int main() {
+  test_split_evaluation_schedule();
   test_invalid_fit_controls();
   test_partial_pruning_preserves_probabilities();
   test_empty_sparse_update();

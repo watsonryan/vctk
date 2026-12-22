@@ -24,10 +24,17 @@ const double F = vctk::learnVDP(residuals, qZ, weights, clusters);
 - `n_threads`: explicit OpenMP thread count (0 = runtime default)
 - `min_split_cluster_obs`, `min_split_partition_obs`: split sensitivity controls
 - `min_split_improvement`: minimum relative free-energy gain to accept a split
+- `split_evaluate_iters` caps full-data VBEM passes when evaluating a proposed split (C++ only, default 1). The separate `split_refine_iters` limit applies to local refinement.
 - `prune_zero_cutoff` removes components whose last parameter update used a smaller effective count
 - `progress_callback`: structured per-outer-iteration progress events
 - `error_callback`: structured error context telemetry on runtime failures
 - `random_seed`: reserved for stochastic extensions
+
+For the historical BCE split schedule, set `split_refine_iters = 16` and
+`split_evaluate_iters = 2`. The historical loop checked its limit after the
+first pass. These are iteration caps and convergence can stop a fit earlier.
+Rebuild C++ clients after upgrading because `VbemOptions` has a new trailing
+field. The C options layout is unchanged.
 
 Pruning retains the fitted parameters of the surviving components. Each
 observation's assignment probabilities are conditioned on those survivors,
