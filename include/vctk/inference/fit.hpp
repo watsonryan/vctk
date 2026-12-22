@@ -47,6 +47,12 @@ enum class PosteriorPolicy {
              ///< assignments.
 };
 
+/// @brief Floating-point and split kernels used by batch inference.
+enum class Arithmetic {
+  stable, ///< Centered scatter and direct stick tails.
+  historical_vdp ///< Serial dense VDP on unweighted exact observations.
+};
+
 /// @brief Controls shared by the four fit functions. Defaults to consistent
 /// reporting.
 struct FitOptions {
@@ -81,6 +87,7 @@ struct FitOptions {
   /// Best-effort failure notification. A throwing observer cannot mask the
   /// error.
   std::function<void(const ErrorContext &)> error_callback{};
+  Arithmetic arithmetic{Arithmetic::stable}; ///< Independent of posterior reporting.
 };
 
 /// @brief Optional borrowed inputs. Keep backing storage alive throughout the

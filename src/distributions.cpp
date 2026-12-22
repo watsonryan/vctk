@@ -109,7 +109,9 @@ void StickBreak::prior_fcalc() noexcept {
          std::lgamma(alpha1_p_ + alpha2_p_);
 }
 
-void StickBreak::update(const Eigen::ArrayXd &Nk) {
+void StickBreak::update(const Eigen::ArrayXd &Nk) { update_sticks(Nk, false); }
+
+void StickBreak::update_sticks(const Eigen::ArrayXd &Nk, bool historical) {
   const Index K = Nk.size();
 
   if (!Nk.allFinite() || (Nk < 0.).any())
@@ -129,11 +131,21 @@ void StickBreak::update(const Eigen::ArrayXd &Nk) {
   }
   std::ranges::sort(ordvec_, obsdesc);
 
-  // Sum the tail directly to preserve small components at large sample masses.
-  double tail = 0.;
-  for (const auto &[idx, count] : ordvec_ | std::views::reverse) {
-    alpha2_(idx) = alpha2_p_ + tail;
-    tail += count;
+  if (historical) {
+    const double total = Nk.sum();
+    double prefix = 0.;
+    for (const auto &[idx, count] : ordvec_) {
+      prefix += count;
+      alpha2_(idx) = alpha2_p_ + (total - prefix);
+    }
+  } else {
+    // Sum the tail directly to preserve small components at large sample
+    // masses.
+    double tail = 0.;
+    for (const auto &[idx, count] : ordvec_ | std::views::reverse) {
+      alpha2_(idx) = alpha2_p_ + tail;
+      tail += count;
+    }
   }
   double cumE_lognv = 0.0;
   for (const auto &[idx, count] : ordvec_) {

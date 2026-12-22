@@ -93,6 +93,20 @@ On Linux substitute `linux-release` throughout. Both platforms provide
 require a C++ OpenMP runtime. The sanitizer presets enable ASan and UBSan.
 See `cmake --list-presets` for the choices on this host.
 
+To reproduce the Ubuntu 24.04 sanitizer job with Clang 18 and libc++,
+keep the environment below for both configuration and the installed
+consumer test. Clang's `-static-libstdc++` flag links the selected libc++
+runtime statically. This avoids an allocation mismatch in the shared
+exception runtime while keeping ASan's allocation checks enabled.
+
+```sh
+export CC=clang-18 CXX=clang++-18
+export CXXFLAGS=-stdlib=libc++ LDFLAGS=-static-libstdc++
+cmake --fresh --preset linux-sanitize -DVCTK_DEPENDENCIES=SYSTEM
+cmake --build --preset build-linux-sanitize --parallel 2
+ctest --preset test-linux-sanitize --no-tests=error
+```
+
 | Configure option | Effect |
 | --- | --- |
 | `VCTK_DEPENDENCIES=SYSTEM` | Find installed packages. Default. |

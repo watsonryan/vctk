@@ -153,6 +153,33 @@ Gaussian model are supported. Synchronize writes to an online accumulator.
 Record compiler, Eigen version and execution settings. Expect small
 floating-point differences across builds, especially near a split threshold.
 
+## Replaying serial VDP fits
+
+Version 0.3.1 exposes the arithmetic used by the archived serial Gaussian
+learner. Rebuild C++ consumers after updating the package. To select it,
+start with the controls and observation order from the original experiment.
+
+```cpp
+vctk::FitOptions options;
+options.execution = vctk::Execution::serial;
+options.arithmetic = vctk::Arithmetic::historical_vdp;
+auto result = vctk::fit_vdp(observations, options);
+```
+
+This policy requires dense, exact, unweighted observations. It uses raw
+second moments, a pivoted LDLT solve, the original power iteration seed,
+prefix subtraction for stick masses and log-domain row normalization.
+Posterior reporting remains independent. A snapshot callback observes
+the terminal E step of a consistent search.
+
+Use the default `Arithmetic::stable` for new studies. Raw moments can lose
+within-cluster variance at large coordinate offsets. The original split
+seed can miss a principal direction. The historical source uses Clang
+expression-level contraction to reproduce the reference build. Exact
+agreement depends on the compiler, architecture and Eigen configuration.
+The regression fixture checks a warm-started E step and its preceding
+posterior against the serial b5ad7dd kernels.
+
 ## Migrating to 0.3
 
 Use `#include <vctk/vctk.hpp>` and `find_package(vctk 0.3 CONFIG REQUIRED)`.

@@ -4,6 +4,7 @@
  * publication.
  * @author Watson
  */
+#include "inference/historical.hpp"
 #include "inference/search.hpp"
 #include "inference/solver.hpp"
 #include <iostream>
@@ -55,6 +56,14 @@ template <Component C>
 void validate(const Batch &data, const MatrixXd *initial,
               const FitOptions &opts) {
   validate_opts(opts);
+  if constexpr (std::same_as<C, HistoricalGaussian>) {
+    if (opts.execution != Execution::serial || opts.sparse ||
+        !data.weights.empty() || !data.covariance.empty())
+      throw std::invalid_argument(
+          "Historical VDP requires serial dense unweighted exact data");
+  } else if (opts.arithmetic != Arithmetic::stable) {
+    throw std::invalid_argument("Unsupported arithmetic policy");
+  }
   const auto &x = data.x;
   if (x.rows() < 1 || x.cols() < 1 ||
       x.rows() > std::numeric_limits<int>::max() || !x.allFinite())
@@ -65,7 +74,8 @@ void validate(const Batch &data, const MatrixXd *initial,
   if constexpr (std::same_as<C, distributions::ExpGamma>)
     if ((x.array() < 0.).any())
       throw std::invalid_argument("BEMM expects nonnegative observations");
-  if constexpr (!std::same_as<C, distributions::GaussWish>)
+  if constexpr (!std::same_as<C, distributions::GaussWish> &&
+                !std::same_as<C, HistoricalGaussian>)
     if (!data.covariance.empty() || opts.posterior_callback)
       throw std::invalid_argument(
           "Uncertainty and snapshots require Gaussian-Wishart components");
@@ -175,7 +185,8 @@ Result<FittedState<C>> solve(Eigen::Ref<const MatrixXd> x, const FitOptions &o,
                       "Repeated split and prune cycle"};
     }
     ++solver.pass;
-    if constexpr (std::same_as<C, distributions::GaussWish>) {
+    if constexpr (std::same_as<C, distributions::GaussWish> ||
+                  std::same_as<C, HistoricalGaussian>) {
       if (o.posterior_callback) {
         phase = "snapshot";
         code = ErrorCode::NumericalFailure;
@@ -226,6 +237,10 @@ Result<FittedState<C>> solve(Eigen::Ref<const MatrixXd> x, const FitOptions &o,
 
 // Compile each supported pair once, keeping Eigen kernels out of public
 // headers.
+template Result<FittedState<HistoricalGaussian>>
+solve<HistoricalSticks, HistoricalGaussian>(Eigen::Ref<const MatrixXd>,
+                                            const FitOptions &, FitInputs,
+                                            const char *);
 template Result<FittedState<distributions::GaussWish>>
 solve<distributions::StickBreak, distributions::GaussWish>(
     Eigen::Ref<const MatrixXd>, const FitOptions &, FitInputs, const char *);

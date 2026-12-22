@@ -6,12 +6,14 @@
  */
 #pragma once
 #include "execution.hpp"
+#include "historical.hpp"
 #include "probabilities.hpp"
 #include <cmath>
 #include <concepts>
 #include <distributions.hpp>
 #include <limits>
 #include <optional>
+#include <probutils.hpp>
 
 namespace vctk::detail {
 using Eigen::ArrayXd;
@@ -97,7 +99,7 @@ void maximize(const Batch &data, const MatrixXd &q, W &w, std::vector<C> &c,
   });
 }
 
-/// @brief Evaluate one E step. Each score is shifted and exponentiated once.
+/// @brief Evaluate one E step with the selected normalization order.
 template <class W, Component C>
 double expectation(const Batch &data, MatrixXd &q, const W &w,
                    const std::vector<C> &c, const FitOptions &opts,
@@ -115,6 +117,12 @@ double expectation(const Batch &data, MatrixXd &q, const W &w,
         throw std::runtime_error("Nonfinite component log score");
     }
   });
+  if constexpr (std::same_as<C, HistoricalGaussian>) {
+    work.offset = probutils::logsumexp(q);
+    for (Index k = 0; k < q.cols(); ++k)
+      q.col(k) = (q.col(k).array() - work.offset.array()).exp();
+    return -work.offset.sum();
+  }
   work.offset = q.rowwise().maxCoeff();
   if (!work.offset.allFinite())
     throw std::runtime_error("No finite assignment score");
