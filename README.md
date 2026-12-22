@@ -134,7 +134,6 @@ fresh prefix, move it, then build separate C and C++ clients.
 - [Streaming updates](docs/online.md) cover stable component IDs, forgetting and sliding windows.
 - [Python and NumPy](docs/python.md) cover fitting, prediction and model interchange.
 - [Performance measurements](docs/performance.md) cover timing, thread selection and numerical checks.
-- [Implementation plan](docs/superpowers/plans/2026-12-21-vctk.md) records the changes and validation scope.
 
 For a two-batch merge run the following commands from the repository root
 after building the examples. The plot script requires Matplotlib.

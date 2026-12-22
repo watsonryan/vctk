@@ -41,3 +41,7 @@
 *.dwo
 
 *build
+
+# Local planning files
+superpowers/
+.superpowers/
