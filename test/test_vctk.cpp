@@ -168,6 +168,142 @@ void test_vdp_rejects_nonfinite_data() {
   assert(threw);
 }
 
+void test_partial_pruning_preserves_probabilities() {
+  MatrixXd X(40, 1);
+  for (int i = 0; i < X.rows(); ++i)
+    X(i, 0) = (i < 28 ? -1. : 1.) + .15 * (i % 7 - 3);
+
+  distributions::StickBreak weights;
+  std::vector<distributions::GaussWish> clusters;
+  MatrixXd qZ;
+  vctk::VbemOptions opts;
+  opts.max_clusters = 2;
+  opts.deterministic = true;
+  // A low threshold retains both clusters. Increasing it must keep the
+  // surviving terminal parameter update, even when E-step mass is removed.
+  (void)vctk::learnVDP(X, qZ, weights, clusters, vctk::PRIORVAL, opts);
+  assert(clusters.size() == 2);
+  const auto &large = clusters[0].getN() > clusters[1].getN() ? clusters[0] : clusters[1];
+  const auto mean = large.getmean().eval();
+  const auto covariance = large.getcov().eval();
+  opts.prune_zero_cutoff = 16.;
+  bool pruned = false;
+  opts.progress_callback = [&](const vctk::LearnProgress &p) {
+    pruned |= p.pruned;
+    if (p.outer_iteration > 5)
+      throw std::logic_error("split and prune did not terminate");
+  };
+  const double f = vctk::learnVDP(X, qZ, weights, clusters, vctk::PRIORVAL, opts);
+  assert(pruned && qZ.cols() == 1);
+  assert(clusters.front().getmean().isApprox(mean));
+  assert(clusters.front().getcov().isApprox(covariance));
+  assert_common(qZ, weights, clusters.size(), f);
+  assert(std::abs(weights.getNk().sum() - X.rows()) < 1e-8);
+}
+
+// The first full-data update falls short of accepting this split. The
+// second succeeds with the same two local refinement passes.
+void test_split_evaluation_schedule() {
+  MatrixXd X(21, 1);
+  for (int i = 0; i < 21; ++i)
+    X(i, 0) = (i < 14 ? -1.3 : 1.3) + .25 * (i % 7 - 3);
+
+  vctk::VbemOptions opts;
+  opts.deterministic = true;
+  opts.max_clusters = 2;
+  opts.split_refine_iters = 2;
+  const auto fit = [&] {
+    distributions::StickBreak weights;
+    std::vector<distributions::GaussWish> clusters;
+    MatrixXd qZ;
+    const double f =
+        vctk::learnVDP(X, qZ, weights, clusters, vctk::PRIORVAL, opts);
+    assert_common(qZ, weights, clusters.size(), f);
+    return clusters.size();
+  };
+  assert(fit() == 1);
+  opts.split_evaluate_iters = 2;
+  assert(fit() == 2);
+}
+
+void test_invalid_fit_controls() {
+  const auto X = make_gauss_data();
+  distributions::StickBreak weights;
+  std::vector<distributions::GaussWish> clusters;
+  MatrixXd qZ = MatrixXd::Constant(1, 1, 42.);
+  for (const auto value : {std::numeric_limits<double>::quiet_NaN(),
+                           std::numeric_limits<double>::infinity()}) {
+    const auto reject = [&](const vctk::VbemOptions &opts, double prior) {
+      try {
+        (void)vctk::learnVDP(X, qZ, weights, clusters, prior, opts);
+      } catch (const std::invalid_argument &) {
+        assert(qZ.size() == 1 && qZ(0, 0) == 42. && clusters.empty());
+        return;
+      }
+      throw std::logic_error("accepted a nonfinite fitting control");
+    };
+    for (const auto field : {&vctk::VbemOptions::converge,
+                             &vctk::VbemOptions::fenergy_delta,
+                             &vctk::VbemOptions::zero_cutoff,
+                             &vctk::VbemOptions::prune_zero_cutoff,
+                             &vctk::VbemOptions::min_split_improvement}) {
+      vctk::VbemOptions opts;
+      opts.max_vbem_iters = 10;
+      opts.*field = value;
+      reject(opts, vctk::PRIORVAL);
+    }
+    reject({}, value);
+  }
+  vctk::VbemOptions opts;
+  opts.split_evaluate_iters = 0;
+  try {
+    (void)vctk::learnVDP(X, qZ, weights, clusters, vctk::PRIORVAL, opts);
+  } catch (const std::invalid_argument &) {
+    return;
+  }
+  throw std::logic_error("accepted zero split evaluation iterations");
+}
+
+void test_empty_sparse_update() {
+  const auto X = make_gauss_data();
+  distributions::StickBreak weights;
+  std::vector<distributions::GaussWish> clusters;
+  MatrixXd qZ;
+  vctk::VbemOptions opts;
+  opts.sparse = true;
+  opts.zero_cutoff = static_cast<double>(X.rows()) + 1.;
+  try {
+    (void)vctk::learnVDP(X, qZ, weights, clusters, vctk::PRIORVAL, opts);
+  } catch (const vctk::RuntimeError &e) {
+    assert(e.code() == vctk::ErrorCode::NumericalFailure);
+    assert(qZ.size() == 0 && clusters.empty());
+    return;
+  }
+  throw std::logic_error("empty sparse update succeeded");
+}
+
+void test_empty_support_preserves_outputs() {
+  const auto X = make_gauss_data();
+  distributions::StickBreak weights;
+  std::vector<distributions::GaussWish> clusters;
+  MatrixXd qZ;
+  vctk::VbemOptions opts;
+  opts.max_clusters = 1;
+  (void)vctk::learnVDP(X, qZ, weights, clusters, vctk::PRIORVAL, opts);
+  const auto before = qZ;
+  const auto old_weights = weights.Elogweight().eval();
+  opts.prune_zero_cutoff = static_cast<double>(X.rows()) + 1.;
+  try {
+    (void)vctk::learnVDP(X, qZ, weights, clusters, vctk::PRIORVAL, opts);
+  } catch (const vctk::RuntimeError &e) {
+    assert(e.code() == vctk::ErrorCode::PruneFailure);
+    assert(qZ == before && clusters.size() == 1);
+    assert((weights.Elogweight() == old_weights).all());
+    return;
+  }
+  throw std::logic_error("returned empty support");
+}
+
 void test_vdp_deterministic_repeatable() {
   const MatrixXd X = make_gauss_data();
 
@@ -328,6 +464,11 @@ void test_strong_exception_guarantee_on_callback_throw() {
 } // namespace
 
 int main() {
+  test_split_evaluation_schedule();
+  test_invalid_fit_controls();
+  test_partial_pruning_preserves_probabilities();
+  test_empty_sparse_update();
+  test_empty_support_preserves_outputs();
   test_vdp();
   test_vdp_threads_option();
   test_bgmm();
