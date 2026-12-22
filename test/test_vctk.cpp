@@ -65,6 +65,42 @@ void test_vdp() {
   assert_common(qZ, weights, clusters.size(), f);
 }
 
+void test_uncertain_observations() {
+  const auto X = make_gauss_data();
+  std::vector<MatrixXd> covariance(X.rows(), MatrixXd::Identity(2, 2));
+  distributions::StickBreak weights;
+  std::vector<distributions::GaussWish> clusters;
+  MatrixXd q;
+  vctk::VbemOptions opts;
+  opts.max_clusters = 1;
+  opts.posterior_policy = vctk::PosteriorPolicy::consistent;
+  (void)vctk::learnVDP(X, q, weights, clusters, 1., opts);
+  const auto baseline = clusters.front().getcov().eval();
+  int calls = 0;
+  opts.posterior_callback = [&](const vctk::PosteriorSnapshot &snapshot) {
+    ++calls;
+    assert(snapshot.responsibilities.isOnes());
+    assert(snapshot.parameter_responsibilities.isOnes());
+    assert(snapshot.effective_counts[0] == X.rows());
+    assert(snapshot.means.size() == 1 && snapshot.covariances.size() == 1);
+  };
+  const auto f = vctk::learnVDPUncertain(X, covariance, q, weights, clusters, 1., opts);
+  assert_common(q, weights, clusters.size(), f);
+  // Eight identity observation covariances add 8 I to the scatter.
+  // The two-dimensional posterior has 2 + 8 degrees of freedom.
+  assert(clusters.front().getcov().isApprox(baseline + 0.8 * MatrixXd::Identity(2, 2)));
+  assert(calls == 1);
+  covariance[3](0, 0) = -1.;
+  q.setConstant(42.);
+  try {
+    (void)vctk::learnVDPUncertain(X, covariance, q, weights, clusters, 1., opts);
+  } catch (const std::invalid_argument &) {
+    assert(q.isConstant(42.) && calls == 1);
+    return;
+  }
+  throw std::logic_error("accepted an indefinite observation covariance");
+}
+
 void test_vdp_threads_option() {
   const MatrixXd X = make_gauss_data();
 
@@ -470,6 +506,7 @@ int main() {
   test_empty_sparse_update();
   test_empty_support_preserves_outputs();
   test_vdp();
+  test_uncertain_observations();
   test_vdp_threads_option();
   test_bgmm();
   test_dgmm();

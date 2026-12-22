@@ -23,26 +23,19 @@ constexpr int kMaxIter = 100;
  * Valid for positive real x.
  */
 [[nodiscard]] double digamma_impl(double x) noexcept {
-  if (std::isnan(x) || std::isinf(x))
-    return std::numeric_limits<double>::quiet_NaN();
-
-  if (x <= 0.0) {
-    // Digamma has poles at non‑positive integers; return NaN
-    return std::numeric_limits<double>::quiet_NaN();
-  }
-
+  if (!std::isfinite(x) || x <= 0.0) return std::numeric_limits<double>::quiet_NaN();
   double result = 0.0;
-  while (x < 6.0) {
+  while (x < 16.0) {
     result -= 1.0 / x;
     x += 1.0;
   }
-
-  // Asymptotic expansion — good to ~1e‑12 for x ≥ 6
   const double inv = 1.0 / x;
   const double inv2 = inv * inv;
-  result += std::log(x) - 0.5 * inv -
-            inv2 * (1.0 / 12.0 - inv2 * (1.0 / 120.0 - inv2 * (1.0 / 252.0)));
-
+  // Bernoulli expansion through x^-12. For x>=16 the first omitted term
+  // has magnitude <= (1/12)*16^-14 < 1.2e-18, below double roundoff.
+  result += std::log(x) - 0.5 * inv - inv2 *
+      (1.0 / 12.0 - inv2 * (1.0 / 120.0 - inv2 * (1.0 / 252.0 - inv2 *
+      (1.0 / 240.0 - inv2 * (1.0 / 132.0 - inv2 * (691.0 / 32760.0))))));
   return result;
 }
 

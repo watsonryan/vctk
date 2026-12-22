@@ -190,3 +190,19 @@ CSV columns:
 - `clusters_found`: inferred cluster count
 - `free_energy`: converged objective
 - `elapsed_ms`: total `learnVDP` runtime in ms
+
+### Observation uncertainty and posterior reporting
+
+Pass one symmetric positive semidefinite covariance per observation row to
+`learnVDPUncertain`. The Gaussian-Wishart updates include each covariance in
+the sufficient scatter and expected log likelihood, including split subsets.
+These are moments of the observations being fitted.
+
+The default `PosteriorPolicy::terminal` retains the final M-step component
+parameters and conditions the E-step probabilities on surviving components.
+For a posterior computed from the returned probabilities, set
+`opts.posterior_policy = vctk::PosteriorPolicy::consistent`. This policy
+prunes by assignment mass, refits after pruning, and recomputes the objective.
+For dense Gaussian-Wishart fits with this policy, `opts.posterior_callback`
+can inspect the terminal E-step and the preceding parameter assignments just
+before the final consistency update. Copy any snapshot data needed later.

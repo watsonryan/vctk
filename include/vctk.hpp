@@ -78,6 +78,19 @@ private:
   ErrorContext context_;
 };
 
+// Optional diagnostic snapshot before the final parameter-consistency refit.
+// Gaussian-Wishart dense fits only; matrices retain input row/column order.
+struct PosteriorSnapshot {
+  Eigen::MatrixXd responsibilities;
+  Eigen::MatrixXd parameter_responsibilities;
+  Eigen::VectorXd effective_counts;
+  std::vector<Eigen::VectorXd> means;
+  std::vector<Eigen::MatrixXd> covariances;
+  double objective{};
+};
+
+enum class PosteriorPolicy { terminal, consistent };
+
 struct VbemOptions {
   int max_vbem_iters{-1};
   int split_refine_iters{15};
@@ -103,6 +116,9 @@ struct VbemOptions {
   // VBEM iteration cap on the complete dataset when evaluating a proposed
   // split. Independent of the subset refinement and outer fit limits.
   int split_evaluate_iters{1};
+  PosteriorPolicy posterior_policy{PosteriorPolicy::terminal};
+  // Dense consistent Gaussian-Wishart fits only.
+  std::function<void(const PosteriorSnapshot &)> posterior_callback{};
 };
 
 // Exception contract:
@@ -112,6 +128,17 @@ struct VbemOptions {
 // - on exception, qZ/weights/clusters outputs are left unchanged.
 [[nodiscard]] double learnVDP(
     Eigen::Ref<const Eigen::MatrixXd> X, Eigen::MatrixXd &qZ,
+    distributions::StickBreak &weights,
+    std::vector<distributions::GaussWish> &clusters,
+    double clusterprior = PRIORVAL, const VbemOptions &opts = {});
+
+// Same-data posterior-mean observations: adds covariance to sufficient scatter
+// and uses its trace against expected precision in every responsibility update.
+// Covariances follow observation rows through split refinement. Outputs retain
+// the ordinary API strong exception guarantee. This is not predictive fitting.
+[[nodiscard]] double learnVDPUncertain(
+    Eigen::Ref<const Eigen::MatrixXd> X,
+    const std::vector<Eigen::MatrixXd>& covariance, Eigen::MatrixXd &qZ,
     distributions::StickBreak &weights,
     std::vector<distributions::GaussWish> &clusters,
     double clusterprior = PRIORVAL, const VbemOptions &opts = {});

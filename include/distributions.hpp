@@ -39,6 +39,14 @@ inline constexpr double APRIOR = 1.0;
 using ArrayXb = Eigen::Array<bool, Eigen::Dynamic, 1>;
 using Index = Eigen::Index;
 
+namespace detail {
+// Validate before entering fitting/OpenMP regions. Covariances are required to
+// be symmetric PSD; this API performs no unreported clipping or unit-dependent
+// tolerance repair. Callers can apply and record their own numerical policy.
+void validate_sample_covariance(Eigen::Ref<const Eigen::MatrixXd> X,
+                                const std::vector<Eigen::MatrixXd>& covariance);
+}
+
 class WeightDist {
 public:
   WeightDist(const WeightDist &) = default;
@@ -171,10 +179,16 @@ public:
 
   void addobs(Eigen::Ref<const Eigen::VectorXd> qZk,
               Eigen::Ref<const Eigen::MatrixXd> X) override;
+  void addobs(Eigen::Ref<const Eigen::VectorXd> qZk,
+              Eigen::Ref<const Eigen::MatrixXd> X,
+              const std::vector<Eigen::MatrixXd>& covariance);
   void update() override;
   void clearobs() override;
   [[nodiscard]] Eigen::VectorXd
   Eloglike(Eigen::Ref<const Eigen::MatrixXd> X) const override;
+  [[nodiscard]] Eigen::VectorXd Eloglike(
+      Eigen::Ref<const Eigen::MatrixXd> X,
+      const std::vector<Eigen::MatrixXd>& covariance) const;
   [[nodiscard]] ArrayXb splitobs(Eigen::Ref<const Eigen::MatrixXd> X) const
       override;
   [[nodiscard]] double fenergy() const noexcept override;

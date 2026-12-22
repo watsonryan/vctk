@@ -69,6 +69,10 @@ void arrfind(const ArrayXb &expression, Eigen::ArrayXi &indtrue,
 [[nodiscard]] Eigen::ArrayXi partobs(const Eigen::MatrixXd &X,
                                      const ArrayXb &Xpart, Eigen::MatrixXd &Xk);
 
+/** Select covariance rows using the exact map returned by partobs. */
+[[nodiscard]] std::vector<Eigen::MatrixXd> subset_covariances(
+    const std::vector<Eigen::MatrixXd>& covariance, const Eigen::ArrayXi& map);
+
 /** Augment assignment matrix `qZ` with a new split column.
  *
  * @throws std::invalid_argument  on shape mismatch.

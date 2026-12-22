@@ -44,6 +44,18 @@ void arrfind(const ArrayXb &expression, ArrayXi &indtrue, ArrayXi &indfalse) {
   return pidx;
 }
 
+std::vector<MatrixXd> subset_covariances(const std::vector<MatrixXd>& covariance,
+                                       const ArrayXi& map) {
+  std::vector<MatrixXd> selected;
+  selected.reserve(static_cast<std::size_t>(map.size()));
+  for (Index row = 0; row < map.size(); ++row) {
+    if (map(row) < 0 || static_cast<std::size_t>(map(row)) >= covariance.size())
+      throw std::out_of_range("covariance subset map contains an invalid row");
+    selected.push_back(covariance[static_cast<std::size_t>(map(row))]);
+  }
+  return selected;
+}
+
 [[nodiscard]] MatrixXd auglabels(const Index k, const ArrayXi &map,
                                  const ArrayXb &Zsplit, const MatrixXd &qZ) {
   if (Zsplit.size() != map.size())

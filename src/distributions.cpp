@@ -1,3 +1,5 @@
+#include <Eigen/Eigenvalues>
+#include <Eigen/Cholesky>
 
 #include "distributions.hpp"
 #include "probutils.hpp"
@@ -203,6 +205,37 @@ void GaussWish::addobs(Eigen::Ref<const Eigen::VectorXd> qZk,
   xx_s_.noalias() += qX.transpose() * X;
 }
 
+namespace detail {
+void validate_sample_covariance(Eigen::Ref<const Eigen::MatrixXd> X,
+                                const std::vector<Eigen::MatrixXd>& covariance) {
+  if (X.rows() == 0 || X.cols() == 0 || !X.allFinite())
+    throw std::invalid_argument("uncertain observations must be nonempty and finite");
+  if (covariance.size() != static_cast<std::size_t>(X.rows()))
+    throw std::invalid_argument("uncertainty row count mismatch");
+  for (const auto& c : covariance) {
+    if (c.rows()!=X.cols() || c.cols()!=X.cols() || !c.allFinite())
+      throw std::invalid_argument("invalid uncertainty shape or values");
+    if ((c.array() != c.transpose().array()).any())
+      throw std::invalid_argument("uncertainty must be symmetric");
+    Eigen::SelfAdjointEigenSolver<Eigen::MatrixXd> eig(c);
+    if (eig.info()!=Eigen::Success || !eig.eigenvalues().allFinite() ||
+        eig.eigenvalues().minCoeff() < 0.0)
+      throw std::invalid_argument("uncertainty must be positive semidefinite");
+  }
+}
+}
+
+void GaussWish::addobs(Eigen::Ref<const Eigen::VectorXd> qZk,
+                       Eigen::Ref<const Eigen::MatrixXd> X,
+                       const std::vector<Eigen::MatrixXd>& covariance) {
+  detail::validate_sample_covariance(X, covariance);
+  if (qZk.rows()!=X.rows() || !qZk.allFinite() || (qZk.array()<0).any())
+    throw std::invalid_argument("invalid uncertainty responsibilities");
+  addobs(qZk, X);
+  for (Eigen::Index i=0; i<X.rows(); ++i)
+    xx_s_.noalias() += qZk(i)*covariance[static_cast<std::size_t>(i)];
+}
+
 void GaussWish::update() {
   Eigen::RowVectorXd xk = Eigen::RowVectorXd::Zero(D_);
   if (N_s_ > 0) {
@@ -258,6 +291,19 @@ Eigen::VectorXd GaussWish::Eloglike(Eigen::Ref<const Eigen::MatrixXd> X) const {
                            fmt::format("GaussWish::Eloglike: {}", e.what())});
   }
   return const_term - 0.5 * nu_ * quad.array();
+}
+
+Eigen::VectorXd GaussWish::Eloglike(
+    Eigen::Ref<const Eigen::MatrixXd> X,
+    const std::vector<Eigen::MatrixXd>& covariance) const {
+  detail::validate_sample_covariance(X, covariance);
+  Eigen::VectorXd result = Eloglike(X);
+  Eigen::LLT<Eigen::MatrixXd> factor(iW_);
+  if (factor.info()!=Eigen::Success)
+    throw std::runtime_error("invalid expected precision in uncertainty likelihood");
+  for (Eigen::Index i=0; i<X.rows(); ++i)
+    result(i) -= 0.5*nu_*factor.solve(covariance[static_cast<std::size_t>(i)]).trace();
+  return result;
 }
 
 ArrayXb GaussWish::splitobs(Eigen::Ref<const Eigen::MatrixXd> X) const {
