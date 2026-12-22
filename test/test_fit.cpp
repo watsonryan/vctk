@@ -7,8 +7,81 @@
 #include <cassert>
 #include <cmath>
 #include <numbers>
+#include <stdexcept>
 #include <vctk/vctk.hpp>
 using Eigen::MatrixXd;
+
+/// @brief Check both posterior policies and the exact inputs to the last M
+/// step.
+void test_reporting() {
+  MatrixXd x(4, 1), seed(4, 2);
+  x << -2., -.1, .3, 3.;
+  seed << 1., 0., .75, .25, .25, .75, 0., 1.;
+  const double frequency[]{1., 2., 3., 1.};
+  const std::vector<MatrixXd> cov(4, MatrixXd::Constant(1, 1, .02));
+  const vctk::FitInputs inputs{frequency, cov, &seed};
+  for (auto fit : {vctk::fit_vdp, vctk::fit_bgmm}) {
+    vctk::FitOptions opts;
+    opts.max_iterations = 1;
+    opts.max_components = 2;
+    int passes = 0;
+    opts.progress_callback = [&](const vctk::FitProgress &p) {
+      assert(p.outer_iteration == 0 && !p.split && p.clusters == 2);
+      ++passes;
+    };
+    std::optional<vctk::PosteriorSnapshot> snapshot;
+    opts.posterior_callback = [&](const vctk::PosteriorSnapshot &s) {
+      snapshot = s;
+    };
+    auto current = fit(x, opts, inputs);
+    assert(current && snapshot && passes == 1);
+    assert(snapshot->parameter_responsibilities == seed);
+    assert(current->responsibilities == snapshot->responsibilities);
+    assert(!current->responsibilities.isApprox(seed));
+    assert(current->diagnostics.parameter_counts.isApprox(
+        current->diagnostics.effective_counts));
+    assert(snapshot->effective_counts.isApprox(
+        seed.transpose() * Eigen::Map<const Eigen::VectorXd>(frequency, 4)));
+    opts.posterior_policy = vctk::PosteriorPolicy::terminal;
+    assert(!fit(x, opts, inputs));
+    opts.posterior_callback = {};
+    auto terminal = fit(x, opts, inputs);
+    assert(terminal && passes == 2);
+    assert(terminal->diagnostics.posterior_policy ==
+           vctk::PosteriorPolicy::terminal);
+    assert(terminal->diagnostics.objective == snapshot->objective);
+    assert(terminal->diagnostics.parameter_counts ==
+           snapshot->effective_counts);
+    assert(terminal->diagnostics.expected_log_weights.allFinite());
+    assert(terminal->responsibilities == snapshot->responsibilities);
+    for (int k = 0; k < 2; ++k) {
+      assert(terminal->model.means().row(k).transpose() == snapshot->means[k]);
+      assert(terminal->model.covariances()[k] == snapshot->covariances[k]);
+    }
+  }
+}
+
+/// @brief Propagate observer errors by value and survive a throwing error
+/// observer.
+void test_observer_errors() {
+  vctk::FitOptions opts;
+  int errors = 0;
+  opts.error_callback = [&](const vctk::ErrorContext &context) {
+    ++errors;
+    assert(context.algorithm == "fit_bemm");
+    assert(context.phase == "progress_callback");
+    assert(context.outer_iteration == 0);
+    assert(context.message == "stop");
+    throw std::runtime_error("secondary failure");
+  };
+  opts.progress_callback = [](const vctk::FitProgress &) {
+    throw std::runtime_error("stop");
+  };
+  const auto result = vctk::fit_bemm(MatrixXd::Ones(4, 1), opts);
+  assert(!result && errors == 1);
+  assert(result.error().code == vctk::ErrorCode::CallbackFailure);
+  assert(result.error().context && result.error().context->message == "stop");
+}
 
 /// Two active components force the exceptional path through a parallel region.
 void test_execution() {
@@ -101,6 +174,8 @@ void test_diagonal_export() {
 
 /// @brief Run the analytical single-component cases and fit regressions.
 int main() {
+  test_reporting();
+  test_observer_errors();
   test_diagonal_export();
   test_weighted_uncertain_split();
   test_execution();

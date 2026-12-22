@@ -15,7 +15,7 @@
 | `src/distributions.cpp` and `src/probutils.cpp` | Accumulate centered statistics, update conjugate parameters, factor matrices and evaluate special functions. |
 | `include/vctk/mixture/model.hpp` | Own a Gaussian density with cached factors. Queries use local scratch storage. |
 | `include/vctk/statistics/online.hpp` | Maintain sufficient statistics and component identity over batches. |
-| `include/vctk.hpp`, `include/vctk_c.h` and `adapters/python/` | Adapt the solver to existing C++ outputs, C status codes and Python exceptions. |
+| `include/vctk_c.h` and `adapters/python/` | Translate fit results into C status codes and Python objects or exceptions. |
 
 Keep measurement definitions, feature transforms, coordinate frames and
 selection policies in the application. AEST can pass conditional moments
@@ -67,7 +67,7 @@ on all observations. Lower variational free energy is better for comparable
 fits on the same data and priors. For generalization, compare held-out
 `model.score(held_out)` in nats per row. Higher scores are better.
 
-Value-returning learners use `PosteriorPolicy::consistent`. After pruning
+By default all four learners use `PosteriorPolicy::consistent`. After pruning
 they refit on retained support and finish with a parameter update at the
 returned assignments. The final objective includes categorical entropy and
 the variational penalty. `diagnostics.effective_counts` contains the
@@ -120,11 +120,10 @@ and save that result. Rebuild C++ clients after the model layout change.
 
 ## Limits, convergence and failures
 
-- `FitOptions::max_iterations` defaults to 300 per main VBEM run. The
-  legacy `VbemOptions::max_vbem_iters` and `vctk_default_options()` default
-  to `-1`, which removes this cap. Split budgets default to 15 local iterations and one
-  full-data evaluation. A repeated split and prune cycle has a separate
-  guard.
+- `FitOptions::max_iterations` defaults to 300 per main VBEM run. Set it
+  to `-1` for an unlimited fit. Split budgets default to 15 local iterations
+  and one full-data evaluation. A repeated split and prune cycle has a
+  separate guard.
 - Inspect `diagnostics.converged`. A capped final fit can return a usable
   model with this flag clear. `iterations` includes proposal work.
   `record_history` stores the main objectives before finalization. Use
@@ -149,87 +148,83 @@ overrides the size threshold. `diagnostics.peak_threads` records the largest
 team observed. Worker exceptions are collected and reported after joining.
 
 Use `Execution::serial` for a serial experiment or when parallelizing over
-independent fits in the caller. Keep each call's inputs unchanged and give
-each legacy call separate output objects. Concurrent reads of one immutable
+independent fits in the caller. Keep the inputs and options unchanged until
+the call returns. Concurrent reads of one immutable
 Gaussian model are supported. Synchronize writes to an online accumulator.
 Record compiler, Eigen version and execution settings. Expect small
 floating-point differences across builds, especially near a split threshold.
 
-## Migration from 0.1
+## Migrating to 0.3
 
-Rebuild C++ consumers with C++23. The option and mixture types gained
-members. Existing `learnVDP`, `learnBGMM`, `learnDGMM` and `learnBEMM`
-calls retain the default `terminal` reporting policy. Parameters reflect
-the last M step, surviving assignments are renormalized after pruning, and
-the reported energy precedes terminal pruning. Parameter counts can differ
-from final assignment counts. For the historical BCE schedule set
-`split_refine_iters = 16` and `split_evaluate_iters = 2`.
+Use `#include <vctk/vctk.hpp>` and `find_package(vctk 0.3 CONFIG REQUIRED)`.
+Install to a fresh prefix so headers from an earlier installation cannot
+mask a missed migration. Rebuild all C++ clients with C++23.
 
-For consistent reporting set `VbemOptions::posterior_policy` to
-`PosteriorPolicy::consistent`. During a sparse search, `zero_cutoff` controls
-activation and `prune_zero_cutoff` controls retention. Consistent finalization
-refits every retained component using its returned assignment mass, including
-components that just fell below the activation threshold.
+| Removed C++ interface | Replacement |
+| --- | --- |
+| `learnVDP` | `fit_vdp(x, options)` |
+| `learnVDPUncertain` | `fit_vdp(x, options, {.covariances = cov})` |
+| `learnBGMM`, `learnDGMM`, `learnBEMM` | `fit_bgmm`, `fit_dgmm`, `fit_bemm` |
+| `VbemOptions` and the `VdpOptions` alias | `FitOptions` |
+| Separate prior argument | `prior_width` |
+| `max_vbem_iters`, `max_clusters` | `max_iterations`, `max_components` |
+| `converge`, `prune_zero_cutoff` | `tolerance`, `pruning_cutoff` |
+| `deterministic = true` | `execution = Execution::serial` |
+| `LearnProgress` | `FitProgress` |
+| Output assignments and free energy | `fit->responsibilities` and `fit->diagnostics.objective` |
+| Gaussian component means and inverse expected precisions | `fit->model.means()` and `fit->model.covariances()` |
+| Weight counts and expected log weights | `diagnostics.effective_counts` and `diagnostics.expected_log_weights` |
+| Component mass from `getN()` | `diagnostics.parameter_counts` |
+| Fit exceptions | Check `fit.error().code`, `.message` and optional `.context` on failure |
 
-`learnVDPUncertain` and the Gaussian vector overloads require one covariance
-per row. They retain the feature branch's strict eigenvalue check. Any
-negative computed eigenvalue, including roundoff at zero, rejects the input.
-The value API uses an LDLT factorization and accepts an empty covariance
-span for point observations. Both validate before fitting. Split refinement
-uses the same row indices for the means and covariances.
+To reproduce the old defaults, explicitly set `max_iterations = -1` and
+`posterior_policy = PosteriorPolicy::terminal`. The unused `random_seed`
+setting has been removed. The solver uses a deterministic split direction.
 
-An optional `posterior_callback` on dense consistent full Gaussian fits
-receives the final E-step assignments, the assignments behind the parameters,
-counts, means, covariances and objective immediately before finalization.
-A snapshot is valid for the duration of the callback.
+### Reporting and observers
 
-The legacy C++ calls throw `std::invalid_argument` for invalid input and
-`vctk::RuntimeError` with a code and context for solver failures. Outputs
-are committed only after success. `progress_callback` runs after each
-outer pass. Its pass index starts at zero. Errors during the posterior
-callback or finalization report the number of completed passes.
-An observer can interrupt the fit by throwing. The
-`error_callback` is best effort and its exceptions are ignored.
+- **Consistent** fits prune using assignment mass and refit on retained
+  support. The two count vectors agree with the weighted column sums of the
+  returned assignments. With sparse updates, `zero_cutoff` selects active
+  components during the search and `pruning_cutoff` governs retention. Every
+  retained component participates in finalization.
+- **Terminal** fits prune using component mass and retain the last M-step
+  parameters and the objective before pruning. After pruning the assignment
+  rows are renormalized and the weight counts are updated. Component counts
+  can differ from weight counts. Even without pruning, the last E step can
+  change assignments relative to the M step.
+- **Snapshots** expose the terminal E step of a dense, consistent
+  `fit_vdp` or `fit_bgmm` search. The callback receives both assignment
+  matrices, parameter masses, means, covariances and objective before
+  finalization. Copy data you need after the callback returns. No extra
+  assignment buffer is needed when the callback is unset.
 
-C clients can initialize the unchanged options layout with
-`vctk_default_options()`. Pass row-major doubles, label storage and a valid
-option pointer to `vctk_learn_vdp_labels`. Check the status before reading
+`progress_callback` runs once per outer pass, starting at zero. The
+posterior callback runs after the last progress event. At that point
+`ErrorContext::outer_iteration` counts completed passes. Throwing from
+either callback aborts the fit with `ErrorCode::CallbackFailure`. The
+optional `error_callback` receives the failure context. Exceptions from
+that observer are ignored. A failed fit publishes no partial result.
+
+An empty covariance span denotes point observations. Otherwise pass one
+finite symmetric positive-semidefinite covariance per row. The fitter
+validates them once with LDLT and keeps them aligned through split
+refinement. Direct `GaussWish` vector calls retain their strict eigenvalue
+check, which may reject a tiny negative computed eigenvalue at the
+semidefinite boundary.
+
+### C and batch merging
+
+The C ABI retains terminal reporting and an unlimited default budget.
+Initialize with `vctk_default_options()`, pass row-major doubles and label
+storage to `vctk_learn_vdp_labels`, and check the status before reading
 outputs. The optional message buffer receives a bounded diagnostic.
 
-Corrected split directions, diagonal variances and retained merge counts can
-change outputs from historical builds. `mergeMixtureModel` greedily pools
-matched components. Its threshold is heuristic and its order matters.
-Use [streaming statistics](online.md) for explicit decay, windows and
-persistent identities.
+Include `<merge.hpp>` for
+`vctk::merge::mergeMixtureModel(x, prior, *fit, alpha, truncation)`.
+The merge uses the fitted component masses. Its threshold is heuristic
+and component order matters. Use [streaming statistics](online.md) for
+explicit decay, windows and persistent identities.
 
-## AEST integration
-
-This branch includes `feature/uncertain-observations` at `ab47f5d`, the
-VCTK revision pinned by AEST. To test a local install, point AEST at the
-exported CMake package. Use the same Eigen installation and C++23 toolchain
-for both builds. These commands assume the two repositories are siblings and
-the VCTK installation uses `lib`.
-
-```sh
-cmake --install build/macos-release --prefix "$PWD/build/install"
-cmake -S ../aest -B build/aest-adapter -G Ninja -DCMAKE_BUILD_TYPE=Release \
-  -DAEST_BUILD_NUMERICS=ON -DAEST_WITH_VCTK=ON -DAEST_BUILD_EXAMPLES=ON \
-  -Dvctk_DIR="$PWD/build/install/lib/cmake/vctk"
-cmake --build build/aest-adapter --target test_vctk aest_replay_noise aest_check_bce_fit
-ctest --test-dir build/aest-adapter -R '^aest\.(vctk|frozen_noise_replay)$' --output-on-failure --no-tests=error
-```
-
-For Homebrew OpenMP builds set `OpenMP_ROOT` for the consumer if necessary.
-Python enables the frozen noise replay test. With AEST's historical BCE
-inputs in `../aest/artifacts/bce-probe-v1/3_lq`, run its six learner refits
-and write the comparison report under the build directory.
-
-```sh
-python3 -B ../aest/experiments/legacy_regression.py build/aest-adapter \
-  ../aest/artifacts/integration build/aest-adapter --artifacts ../aest/artifacts --groups learner
-```
-
-The AEST offline provisioning wrapper inspected on 2026-12-21 pins its own
-source revision and compiles it as C++20. Updating that workflow to VCTK
-0.2 requires C++23 and a revision containing these changes. The installed
-package already propagates the language requirement.
+See the [AEST migration guide](AEST_MIGRATION.md) for the ICE snapshot,
+historical BCE settings, package changes and regression commands.

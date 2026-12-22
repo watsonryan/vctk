@@ -6,8 +6,6 @@
  */
 #include <Eigen/Core>
 
-#include <algorithm>
-#include <cmath>
 #include <filesystem>
 #include <fmt/format.h>
 #include <fstream>
@@ -18,8 +16,8 @@
 #include <stdexcept>
 #include <vector>
 
-#include "distributions.hpp"
-#include "vctk.hpp"
+#include <merge.hpp>
+#include <vctk/vctk.hpp>
 
 namespace {
 
@@ -115,21 +113,17 @@ void write_points_csv(const std::filesystem::path &path,
 
 /// @brief Export posterior means and normalized assignment masses.
 void write_centers_csv(const std::filesystem::path &path,
-                       const std::vector<distributions::GaussWish> &clusters,
-                       const distributions::StickBreak &weights) {
+                       const vctk::GaussianMixture &model) {
   std::ofstream out(path);
   out << std::setprecision(std::numeric_limits<double>::max_digits10);
   if (!out)
     throw std::runtime_error(fmt::format(
         "failed to open centers CSV for writing: {}", path.string()));
 
-  const Eigen::ArrayXd w = weights.getNk() / weights.getNk().sum();
-
   out << "cluster,mean_x,mean_y,weight\n";
-  for (std::size_t k = 0; k < clusters.size(); ++k) {
-    const auto &m = clusters[k].getmean();
-    const double wk = (k < static_cast<std::size_t>(w.size())) ? w(k) : 0.0;
-    out << k << ',' << m(0) << ',' << m(1) << ',' << wk << '\n';
+  for (Eigen::Index k = 0; k < model.size(); ++k) {
+    out << k << ',' << model.means()(k, 0) << ',' << model.means()(k, 1) << ','
+        << model.weights()(k) << '\n';
   }
 }
 
@@ -158,28 +152,20 @@ int main() {
     const Eigen::MatrixXd X1 = make_data();
     const Eigen::MatrixXd X2 = make_data_batch2();
 
-    Eigen::MatrixXd qZ1;
-    Eigen::MatrixXd qZ2;
-    distributions::StickBreak weights1;
-    distributions::StickBreak weights2;
-    std::vector<distributions::GaussWish> clusters1;
-    std::vector<distributions::GaussWish> clusters2;
-
-    vctk::VbemOptions opts;
-    opts.posterior_policy = vctk::PosteriorPolicy::consistent;
-    opts.max_clusters = 10;
-    opts.max_vbem_iters = 100;
+    vctk::FitOptions opts;
+    opts.max_components = 10;
+    opts.max_iterations = 100;
     opts.split_refine_iters = 20;
 
-    const double F1 =
-        vctk::learnVDP(X1, qZ1, weights1, clusters1, vctk::PRIORVAL, opts);
-    const auto prior = vctk::merge::mergeMixtureModel(X1, qZ1, {}, clusters1,
-                                                      weights1, 0.05, 32);
-
-    const double F2 =
-        vctk::learnVDP(X2, qZ2, weights2, clusters2, vctk::PRIORVAL, opts);
-    const auto merged = vctk::merge::mergeMixtureModel(
-        X2, qZ2, prior, clusters2, weights2, 0.05, 32);
+    const auto first = vctk::fit_vdp(X1, opts);
+    if (!first)
+      throw std::runtime_error(first.error().message);
+    const auto prior = vctk::merge::mergeMixtureModel(X1, {}, *first, 0.05, 32);
+    const auto second = vctk::fit_vdp(X2, opts);
+    if (!second)
+      throw std::runtime_error(second.error().message);
+    const auto merged =
+        vctk::merge::mergeMixtureModel(X2, prior, *second, 0.05, 32);
 
     const std::filesystem::path out_dir = "build/examples";
     std::filesystem::create_directories(out_dir);
@@ -188,15 +174,15 @@ int main() {
     const auto centers_csv = out_dir / "vdp_centers.csv";
     const auto merged_centers_csv = out_dir / "vdp_merged_centers.csv";
 
-    write_points_csv(points_csv, X2, qZ2);
-    write_centers_csv(centers_csv, clusters2, weights2);
+    write_points_csv(points_csv, X2, second->responsibilities);
+    write_centers_csv(centers_csv, second->model);
     write_merged_centers_csv(merged_centers_csv, merged);
 
     spdlog::info("VDP + Merge complete");
     spdlog::info("Batch1: N={} D={} clusters={} F={}", X1.rows(), X1.cols(),
-                 clusters1.size(), F1);
+                 first->model.size(), first->diagnostics.objective);
     spdlog::info("Batch2: N={} D={} clusters={} F={}", X2.rows(), X2.cols(),
-                 clusters2.size(), F2);
+                 second->model.size(), second->diagnostics.objective);
     spdlog::info("Merged global components: {}", merged.size());
     spdlog::info("Wrote: {}", points_csv.string());
     spdlog::info("Wrote: {}", centers_csv.string());

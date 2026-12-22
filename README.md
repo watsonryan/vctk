@@ -61,13 +61,14 @@ compact file format under “Diagonal models.”
 
 `FitInputs` accepts positive frequency weights and initial responsibilities.
 Full Gaussian fits also accept one conditional feature covariance per row.
-The C++ interface in `<vctk.hpp>` retains `learnVDPUncertain` for AEST.
-It carries the covariance with each row through split refinement, includes
-it in the sufficient scatter and accounts for it in each expected log
-likelihood. The default `PosteriorPolicy::terminal` keeps the last parameter
-update. Choose `PosteriorPolicy::consistent` to recompute parameters and the
-objective from the returned assignments. Dense consistent fits can inspect
-the state before that update with `posterior_callback`.
+Each covariance follows its row through split refinement and contributes to
+both the sufficient scatter and the expected log likelihood.
+
+All four learners use `FitOptions`. The default `PosteriorPolicy::consistent`
+refits parameters and recomputes the objective at the returned assignments.
+Choose `PosteriorPolicy::terminal` to retain the last parameter update and
+pre-pruning objective. Dense, consistent full Gaussian fits can inspect both
+assignment matrices before the final refit with `posterior_callback`.
 
 Use `fit->responsibilities` to analyze the variational training partition.
 Use `fit->model.responsibilities(x)` to apply the fitted Gaussian density.
@@ -105,15 +106,20 @@ See `cmake --list-presets` for the choices on this host.
 
 ## Install and consume
 
+Version 0.3 removes the output-parameter C++ learners and the top-level
+`<vctk.hpp>` header. Rebuild against a fresh prefix using `<vctk/vctk.hpp>`.
+See the [migration guide](docs/PRODUCTION.md) and
+[AEST adapter notes](docs/AEST_MIGRATION.md).
+
 ```sh
-cmake --install build/macos-release --prefix "$PWD/build/install"
+cmake --install build/macos-release --prefix "$PWD/build/install-0.3"
 ```
 
 In a consuming CMake project with C++ enabled, add the installation prefix to
 `CMAKE_PREFIX_PATH` and link the exported target.
 
 ```cmake
-find_package(vctk 0.2 CONFIG REQUIRED)
+find_package(vctk 0.3 CONFIG REQUIRED)
 target_link_libraries(my_experiment PRIVATE vctk::vctk)
 ```
 

@@ -85,8 +85,9 @@ conditional = model.conditional([0], np.array([3.]))
 print(conditional.mean, conditional.covariance)
 ```
 
-`fit.responsibilities` contains the N by K variational assignments used for
-training. `fit.objective` is their final variational free energy. Inspect
+`fit.responsibilities` contains the N by K variational assignments returned
+by training. `fit.objective` is the variational free energy reported under
+the selected posterior policy. Inspect
 `fit.diagnostics.converged` before comparing runs that might have reached an
 iteration cap. With `record_history` enabled each entry in
 `fit.diagnostics.history` records the model selection pass, component count
@@ -94,6 +95,73 @@ and objective before finalization. For automatic scheduling set
 `options.execution = vctk.Execution.automatic` and optionally set
 `options.n_threads` to a positive upper bound. OpenMP requires a build with
 `-DVCTK_USE_OPENMP=ON`.
+
+## Choose the reported posterior
+
+The default `options.posterior_policy = vctk.PosteriorPolicy.consistent`
+refits the retained components to the returned assignments and evaluates
+their objective. This final update uses all rows even after a sparse search.
+Use `vctk.PosteriorPolicy.terminal` to retain the last parameter update and
+the objective before pruning. The two policies can produce different models
+when pruning changes the assignments.
+
+`fit.diagnostics.posterior_policy` records the choice. The vector
+`effective_counts` gives the masses used for the mixture weights, and
+`parameter_counts` gives the masses used for the component estimates.
+Terminal pruning redistributes mass among surviving labels, so these vectors
+can differ. `expected_log_weights` gives the variational expectation of the
+log weight for each component. All three vectors use the model's component
+order.
+
+## Tune the search
+
+| `FitOptions` field | Default | Effect |
+| --- | --- | --- |
+| `max_iterations`, `max_components` | 300, −1 | Limit iterations per main fit and the component count. Set either to −1 to remove its limit. |
+| `prior_width` | 1 | Set the positive component prior scale. |
+| `tolerance`, `absolute_tolerance` | 1e−5, 1e−12 | Stop when the absolute objective change is at most the absolute tolerance plus the relative tolerance times the magnitude of the previous objective. |
+| `fenergy_delta` | 1e−6 | Permit this relative increase in free energy in addition to the absolute tolerance. Larger increases raise an error. |
+| `sparse`, `zero_cutoff` | False, 0.1 | In sparse mode, skip components below this effective mass during search. |
+| `pruning_cutoff` | 0.1 | Remove components below this effective mass. |
+| `min_split_cluster_obs`, `min_split_partition_obs` | 4, 2 | Require this much effective mass for a split trial and this many distinct rows per partition. |
+| `split_refine_iters`, `split_evaluate_iters` | 15, 1 | Limit local proposal and full-data evaluation iterations. |
+| `min_split_improvement` | 1e−5 | Require a relative objective improvement to accept a split. |
+| `verbose` | False | Write a summary of each model selection pass to the native diagnostic stream. |
+
+## Observe a fit
+
+Assign Python callables to the options before fitting. Each callback receives
+an owning copy of its event. The event and its arrays remain usable after
+the callback returns. The extension acquires the Python interpreter lock
+for each callback. Set a callback to `None` to disable it on the next fit.
+
+```python
+progress, snapshots, failures = [], [], []
+observed = vctk.FitOptions()
+observed.max_components = 4
+observed.progress_callback = progress.append
+observed.posterior_callback = snapshots.append
+observed.error_callback = failures.append
+result = vctk.fit_vdp(x, observed)
+print([(p.outer_iteration, p.clusters, p.free_energy) for p in progress])
+print(snapshots[0].objective, result.objective)
+```
+
+- `progress_callback` receives a `FitProgress` after each model selection
+  pass. Its zero-based `outer_iteration`, surviving `clusters`, `free_energy`,
+  `pruned` and `split` describe the pass before the next accepted split.
+- `posterior_callback` receives one `PosteriorSnapshot` immediately before
+  the final consistency update. This requires a dense, consistent `fit_vdp`.
+  It stores two N by K arrays. The final E step produced `responsibilities`,
+  while the preceding parameter update used `parameter_responsibilities`.
+  The snapshot also includes parameter `effective_counts`, K by D `means`,
+  K by D by D `covariances` and the terminal `objective`. Leave the callback
+  disabled to avoid storing this extra data.
+- `error_callback` receives an `ErrorContext` when the native fit fails.
+  Inspect `algorithm`, `phase`, `outer_iteration`, `clusters`, `free_energy`
+  and `message`. Exceptions raised by this observer leave the original
+  error intact. Exceptions from progress or posterior callbacks stop the
+  fit and surface as `RuntimeError` with the callback's error message.
 
 ## Frequencies, uncertainty and warm starts
 

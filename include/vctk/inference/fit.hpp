@@ -6,9 +6,10 @@
  */
 #pragma once
 #include <cstddef>
+#include <functional>
 #include <span>
-#include <vector>
 #include <vctk/mixture/model.hpp>
+#include <vector>
 
 namespace vctk {
 /// @brief Execution strategy for component operations.
@@ -17,8 +18,37 @@ enum class Execution {
   serial     ///< Use the same serial arithmetic path regardless of OpenMP.
 };
 
-/// @brief Options for value-returning learners. Dense fits report consistent
-/// posteriors.
+/// @brief Progress after fitting and pruning, before applying an accepted
+/// split.
+struct FitProgress {
+  int outer_iteration{}; ///< Zero-based model selection pass.
+  int clusters{};        ///< Surviving components before splitting.
+  double free_energy{};  ///< Objective from the latest VBEM pass.
+  bool pruned{};         ///< Whether this pass removed any components.
+  bool split{}; ///< Whether a candidate was accepted for the next pass.
+};
+
+/// @brief Dense Gaussian posterior just before the final consistency update.
+struct PosteriorSnapshot {
+  Eigen::MatrixXd responsibilities; ///< Terminal categorical probabilities.
+  Eigen::MatrixXd parameter_responsibilities; ///< Probabilities used to
+                                              ///< estimate parameters.
+  Eigen::VectorXd effective_counts;   ///< Parameter masses in component order.
+  std::vector<Eigen::VectorXd> means; ///< Posterior locations.
+  std::vector<Eigen::MatrixXd>
+      covariances;    ///< Inverses of expected precisions.
+  double objective{}; ///< Variational free energy at the terminal E step.
+};
+
+/// @brief Defines which posterior the public learner returns.
+enum class PosteriorPolicy {
+  terminal,  ///< Keep last parameter update and pre-pruning objective.
+  consistent ///< Refit parameters and evaluate energy at the returned
+             ///< assignments.
+};
+
+/// @brief Controls shared by the four fit functions. Defaults to consistent
+/// reporting.
 struct FitOptions {
   int max_components{-1};  ///< Positive component limit or -1.
   int max_iterations{300}; ///< Positive iteration limit per fit or -1.
@@ -32,8 +62,26 @@ struct FitOptions {
   int split_evaluate_iters{1}; ///< Full-data evaluation budget.
   double pruning_cutoff{.1};   ///< Remove components below this effective mass.
   double min_split_improvement{1.e-5}; ///< Required relative energy gain.
+  int min_split_cluster_obs{4};   ///< Minimum effective mass for a split trial.
+  int min_split_partition_obs{2}; ///< Minimum distinct rows on each side.
+  double fenergy_delta{1.e-6}; ///< Permitted relative increase in free energy.
+  double absolute_tolerance{1.e-12}; ///< Absolute tolerance near zero.
+  bool sparse{
+      false}; ///< Skip components with mass below zero_cutoff during search.
+  double zero_cutoff{.1}; ///< Activation threshold for sparse updates.
+  bool verbose{
+      false}; ///< Write model selection progress to the diagnostic stream.
+  PosteriorPolicy posterior_policy{
+      PosteriorPolicy::consistent}; ///< Parameter reporting stage.
+  /// Called after each model selection pass. Throw to cancel the fit.
+  std::function<void(const FitProgress &)> progress_callback{};
+  /// Observe the terminal E step before the consistency update. Available
+  /// for dense, consistent VDP and BGMM fits. Copy any data needed later.
+  std::function<void(const PosteriorSnapshot &)> posterior_callback{};
+  /// Best-effort failure notification. A throwing observer cannot mask the
+  /// error.
+  std::function<void(const ErrorContext &)> error_callback{};
 };
-using VdpOptions = FitOptions; ///< Options accepted by fit_vdp.
 
 /// @brief Optional borrowed inputs. Keep backing storage alive throughout the
 /// call.
@@ -57,8 +105,10 @@ struct Iteration {
 
 /// @brief Work counters and the state described by the returned fit.
 struct FitDiagnostics {
-  double objective{}; ///< Complete free energy at returned assignments and
-                      ///< parameters.
+  double
+      objective{}; ///< Final consistent energy or pre-pruning terminal energy.
+  PosteriorPolicy posterior_policy{
+      PosteriorPolicy::consistent}; ///< Stage used for the model.
   bool converged{}; ///< True if the last main fit reached tolerance before its
                     ///< cap.
   std::size_t iterations{}; ///< VBEM passes including candidate fits, excluding
@@ -68,8 +118,12 @@ struct FitDiagnostics {
       rejected_splits{}; ///< Evaluated proposals that failed acceptance.
   std::size_t pruned_components{}; ///< Total number removed.
   int peak_threads{1};             ///< Largest team observed during the fit.
+  /// Counts of the weight posterior. Terminal pruning conditions these on
+  /// surviving labels and leaves the parameter counts unchanged.
+  Eigen::VectorXd effective_counts;
+  Eigen::VectorXd parameter_counts; ///< Mass used to estimate each component.
   Eigen::VectorXd
-      effective_counts; ///< Frequency-weighted sum per assignment column.
+      expected_log_weights;       ///< Variational E[log pi] in component order.
   std::vector<Iteration> history; ///< Main-fit objectives when requested.
 };
 

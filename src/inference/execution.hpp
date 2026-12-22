@@ -7,7 +7,6 @@
 #pragma once
 #include <algorithm>
 #include <exception>
-#include <vctk.hpp>
 #include <vctk/inference/fit.hpp>
 #if defined(VCTK_HAS_OPENMP)
 #include <omp.h>
@@ -16,9 +15,9 @@ namespace vctk::detail {
 /// @brief Keep single-component fits and small batches off the OpenMP runtime.
 class Executor {
 public:
-  Executor(const VbemOptions &options, FitDiagnostics &report)
-      : limit_(options.deterministic ? 1 : options.n_threads), report_(report) {
-  }
+  Executor(const FitOptions &options, FitDiagnostics &report)
+      : limit_(options.execution == Execution::serial ? 1 : options.n_threads),
+        report_(report) {}
 
   /// @brief Each iteration owns its output. Report the first failing index
   /// after joining.

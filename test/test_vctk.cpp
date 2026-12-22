@@ -1,10 +1,11 @@
 /**
  * @file test_vctk.cpp
- * @brief Verify assignment invariants, split schedules and transactional fitting.
+ * @brief Verify assignment invariants, split schedules and fit errors.
  * @author Watson
  */
 #include <cassert>
 #include <cmath>
+#include <concepts>
 #include <iostream>
 #include <limits>
 #include <stdexcept>
@@ -13,16 +14,18 @@
 
 #include <Eigen/Dense>
 
-#include "distributions.hpp"
-#include "vctk.hpp"
+#include <vctk/vctk.hpp>
 
 namespace {
 
 using Eigen::MatrixXd;
-using Eigen::VectorXd;
+using vctk::ErrorCode;
+using vctk::Execution;
+using vctk::FitOptions;
 
 /// @brief Verify finite normalized assignments for every observation.
 void assert_prob_rows(const MatrixXd &qZ) {
+  assert(qZ.allFinite() && (qZ.array() >= 0.).all());
   for (Eigen::Index i = 0; i < qZ.rows(); ++i) {
     const double s = qZ.row(i).sum();
     assert(std::isfinite(s));
@@ -34,519 +37,348 @@ void assert_prob_rows(const MatrixXd &qZ) {
 MatrixXd make_gauss_data() {
   MatrixXd X(8, 2);
   X << -2.0, -2.1, -1.9, -2.0, -2.2, -1.8, -1.7, -2.3, // cluster A
-      2.0, 2.1, 1.9, 2.2, 2.3, 1.8, 2.1, 1.7;           // cluster B
+      2.0, 2.1, 1.9, 2.2, 2.3, 1.8, 2.1, 1.7;          // cluster B
   return X;
 }
 
 /// @brief Construct positive observations for exponential components.
 MatrixXd make_nonneg_data() {
   MatrixXd X(8, 2);
-  X << 0.2, 0.3, 0.4, 0.3, 0.25, 0.35, 0.45, 0.4, 2.0, 2.2, 2.1, 2.3, 2.4,
-      1.9, 2.2, 2.0;
+  X << 0.2, 0.3, 0.4, 0.3, 0.25, 0.35, 0.45, 0.4, 2.0, 2.2, 2.1, 2.3, 2.4, 1.9,
+      2.2, 2.0;
   return X;
 }
 
-template <class W>
-void assert_common(const MatrixXd &qZ, const W &weights, std::size_t n_clusters,
-                   double f) {
-  assert(std::isfinite(f));
-  assert(qZ.rows() > 0);
-  assert(qZ.cols() > 0);
-  assert_prob_rows(qZ);
-  assert(static_cast<std::size_t>(qZ.cols()) == n_clusters);
-  assert(static_cast<std::size_t>(weights.Elogweight().size()) == n_clusters);
+/// @brief Check dimensions, probabilities and posterior diagnostics.
+template <class Model>
+void assert_common(const vctk::Result<vctk::FitResult<Model>> &fit,
+                   Eigen::Index rows) {
+  assert(fit);
+  const auto &q = fit->responsibilities;
+  const auto &info = fit->diagnostics;
+  assert(std::isfinite(info.objective));
+  assert(q.rows() == rows && q.cols() > 0);
+  assert_prob_rows(q);
+  assert(info.parameter_counts.size() == q.cols());
+  assert(info.effective_counts.size() == q.cols());
+  assert(info.expected_log_weights.size() == q.cols());
+  assert(info.expected_log_weights.allFinite());
+  if constexpr (std::same_as<Model, vctk::GaussianMixture>) {
+    assert(fit->model.size() == q.cols());
+  } else {
+    assert(fit->model.weights.size() == q.cols());
+    assert(fit->model.rates.rows() == q.cols());
+    assert(fit->model.rates.allFinite() &&
+           (fit->model.rates.array() > 0.).all());
+  }
 }
 
-/// @brief Check dimensions and probabilities for a stick-breaking prior.
-void test_vdp() {
-  const MatrixXd X = make_gauss_data();
-
-  distributions::StickBreak weights;
-  std::vector<distributions::GaussWish> clusters;
-  MatrixXd qZ;
-
-  vctk::VbemOptions opts;
-  opts.max_clusters = 4;
-  opts.max_vbem_iters = 50;
+/// @brief Exercise all four learners and the explicit worker budget.
+void test_learners() {
+  const MatrixXd x = make_gauss_data();
+  FitOptions opts;
+  opts.max_components = 4;
+  opts.max_iterations = 50;
   opts.split_refine_iters = 10;
-
-  const double f = vctk::learnVDP(X, qZ, weights, clusters, vctk::PRIORVAL, opts);
-  assert_common(qZ, weights, clusters.size(), f);
+  assert_common(vctk::fit_vdp(x, opts), x.rows());
+  assert_common(vctk::fit_bgmm(x, opts), x.rows());
+  const auto diagonal = vctk::fit_dgmm(x, opts);
+  assert_common(diagonal, x.rows());
+  assert(diagonal->model.is_diagonal());
+  const auto positive = make_nonneg_data();
+  assert_common(vctk::fit_bemm(positive, opts), positive.rows());
+  opts.n_threads = 2;
+  const auto limited = vctk::fit_vdp(x, opts);
+  assert_common(limited, x.rows());
+  assert(limited->diagnostics.peak_threads <= 2);
 }
 
-/// @brief Check the covariance contribution and observer rollback.
+/// @brief Check that observation uncertainty changes scatter and invalid rows
+/// never reach observers.
 void test_uncertain_observations() {
-  const auto X = make_gauss_data();
-  std::vector<MatrixXd> covariance(X.rows(), MatrixXd::Identity(2, 2));
-  distributions::StickBreak weights;
-  std::vector<distributions::GaussWish> clusters;
-  MatrixXd q;
-  vctk::VbemOptions opts;
-  opts.max_clusters = 1;
-  opts.posterior_policy = vctk::PosteriorPolicy::consistent;
-  (void)vctk::learnVDP(X, q, weights, clusters, 1., opts);
-  const auto baseline = clusters.front().getcov().eval();
+  const auto x = make_gauss_data();
+  std::vector<MatrixXd> covariance(x.rows(), MatrixXd::Identity(2, 2));
+  FitOptions opts;
+  opts.max_components = 1;
+  const auto plain = vctk::fit_vdp(x, opts);
+  assert_common(plain, x.rows());
   int calls = 0;
   opts.posterior_callback = [&](const vctk::PosteriorSnapshot &snapshot) {
     ++calls;
     assert(snapshot.responsibilities.isOnes());
     assert(snapshot.parameter_responsibilities.isOnes());
-    assert(snapshot.effective_counts[0] == X.rows());
+    assert(snapshot.effective_counts[0] == x.rows());
     assert(snapshot.means.size() == 1 && snapshot.covariances.size() == 1);
   };
-  const auto f = vctk::learnVDPUncertain(X, covariance, q, weights, clusters, 1., opts);
-  assert_common(q, weights, clusters.size(), f);
-  // Eight identity observation covariances add 8 I to the scatter.
-  // The two-dimensional posterior has 2 + 8 degrees of freedom.
-  assert(clusters.front().getcov().isApprox(baseline + 0.8 * MatrixXd::Identity(2, 2)));
+  const auto fit = vctk::fit_vdp(x, opts, {.covariances = covariance});
+  assert_common(fit, x.rows());
+  // Eight identity covariances divided by 2 + 8 posterior degrees of freedom.
+  const auto &baseline = plain->model.covariances().front();
+  assert(fit->model.covariances().front().isApprox(
+      baseline + 0.8 * MatrixXd::Identity(2, 2)));
   assert(calls == 1);
   covariance[3](0, 0) = -1.;
-  q.setConstant(42.);
-  try {
-    (void)vctk::learnVDPUncertain(X, covariance, q, weights, clusters, 1., opts);
-  } catch (const std::invalid_argument &) {
-    assert(q.isConstant(42.) && calls == 1);
-    return;
+  const auto rejected = vctk::fit_vdp(x, opts, {.covariances = covariance});
+  assert(!rejected && rejected.error().code == ErrorCode::InvalidArgument);
+  assert(calls == 1 && fit->responsibilities.isOnes());
+}
+
+/// @brief Reject negative exponential data and nonfinite Gaussian features.
+void test_invalid_data() {
+  MatrixXd x(2, 1);
+  x << -1., .1;
+  const auto negative = vctk::fit_bemm(x);
+  assert(!negative && negative.error().code == ErrorCode::InvalidArgument);
+  for (double invalid : {std::numeric_limits<double>::infinity(),
+                         std::numeric_limits<double>::quiet_NaN()}) {
+    auto gaussian = make_gauss_data();
+    gaussian(2, 1) = invalid;
+    const auto fit = vctk::fit_vdp(gaussian);
+    assert(!fit && fit.error().code == ErrorCode::InvalidArgument);
   }
-  throw std::logic_error("accepted an indefinite observation covariance");
 }
 
-/// @brief Exercise the per-fit worker limit.
-void test_vdp_threads_option() {
-  const MatrixXd X = make_gauss_data();
-
-  distributions::StickBreak weights;
-  std::vector<distributions::GaussWish> clusters;
-  MatrixXd qZ;
-
-  vctk::VbemOptions opts;
-  opts.max_clusters = 4;
-  opts.max_vbem_iters = 50;
-  opts.split_refine_iters = 10;
-  opts.n_threads = 2;
-
-  const double f = vctk::learnVDP(X, qZ, weights, clusters, vctk::PRIORVAL, opts);
-  assert_common(qZ, weights, clusters.size(), f);
-}
-
-/// @brief Check full Gaussian inference with finite Dirichlet weights.
-void test_bgmm() {
-  const MatrixXd X = make_gauss_data();
-
-  distributions::Dirichlet weights;
-  std::vector<distributions::GaussWish> clusters;
-  MatrixXd qZ;
-
-  vctk::VbemOptions opts;
-  opts.max_clusters = 4;
-  opts.max_vbem_iters = 50;
-  opts.split_refine_iters = 10;
-
-  const double f =
-      vctk::learnBGMM(X, qZ, weights, clusters, vctk::PRIORVAL, opts);
-  assert_common(qZ, weights, clusters.size(), f);
-}
-
-/// @brief Check the diagonal Gaussian learner on two features.
-void test_dgmm() {
-  const MatrixXd X = make_gauss_data();
-
-  distributions::Dirichlet weights;
-  std::vector<distributions::NormGamma> clusters;
-  MatrixXd qZ;
-
-  vctk::VbemOptions opts;
-  opts.max_clusters = 4;
-  opts.max_vbem_iters = 50;
-  opts.split_refine_iters = 10;
-
-  const double f =
-      vctk::learnDGMM(X, qZ, weights, clusters, vctk::PRIORVAL, opts);
-  assert_common(qZ, weights, clusters.size(), f);
-}
-
-/// @brief Check exponential inference on positive observations.
-void test_bemm() {
-  const MatrixXd X = make_nonneg_data();
-
-  distributions::Dirichlet weights;
-  std::vector<distributions::ExpGamma> clusters;
-  MatrixXd qZ;
-
-  vctk::VbemOptions opts;
-  opts.max_clusters = 4;
-  opts.max_vbem_iters = 50;
-  opts.split_refine_iters = 10;
-
-  const double f =
-      vctk::learnBEMM(X, qZ, weights, clusters, vctk::PRIORVAL, opts);
-  assert_common(qZ, weights, clusters.size(), f);
-}
-
-/// @brief Reject negative inputs before attempting an exponential fit.
-void test_bemm_rejects_negative_data() {
-  MatrixXd X(2, 1);
-  X << -1.0, 0.1;
-
-  distributions::Dirichlet weights;
-  std::vector<distributions::ExpGamma> clusters;
-  MatrixXd qZ;
-
-  bool threw = false;
-  try {
-    (void)vctk::learnBEMM(X, qZ, weights, clusters);
-  } catch (const std::invalid_argument &) {
-    threw = true;
-  }
-  assert(threw);
-}
-
-/// @brief Reject nonfinite features before fitting.
-void test_vdp_rejects_nonfinite_data() {
-  MatrixXd X(4, 2);
-  X << 0.0, 1.0, 2.0, 3.0, 4.0, std::numeric_limits<double>::infinity(), 6.0,
-      7.0;
-
-  distributions::StickBreak weights;
-  std::vector<distributions::GaussWish> clusters;
-  MatrixXd qZ;
-
-  bool threw = false;
-  try {
-    (void)vctk::learnVDP(X, qZ, weights, clusters);
-  } catch (const std::invalid_argument &) {
-    threw = true;
-  }
-  assert(threw);
-}
-
-/// @brief Check the terminal posterior contract on reduced support.
+/// @brief Terminal pruning preserves the previous M-step parameters of the
+/// survivor.
 void test_partial_pruning_preserves_probabilities() {
-  MatrixXd X(40, 1);
-  for (int i = 0; i < X.rows(); ++i)
-    X(i, 0) = (i < 28 ? -1. : 1.) + .15 * (i % 7 - 3);
-
-  distributions::StickBreak weights;
-  std::vector<distributions::GaussWish> clusters;
-  MatrixXd qZ;
-  vctk::VbemOptions opts;
-  opts.max_clusters = 2;
-  opts.deterministic = true;
-  // A low threshold retains both clusters. Increasing it must keep the
-  // surviving terminal parameter update, even when E-step mass is removed.
-  (void)vctk::learnVDP(X, qZ, weights, clusters, vctk::PRIORVAL, opts);
-  assert(clusters.size() == 2);
-  const auto &large = clusters[0].getN() > clusters[1].getN() ? clusters[0] : clusters[1];
-  const auto mean = large.getmean().eval();
-  const auto covariance = large.getcov().eval();
-  opts.prune_zero_cutoff = 16.;
+  MatrixXd x(40, 1);
+  for (int i = 0; i < x.rows(); ++i)
+    x(i, 0) = (i < 28 ? -1. : 1.) + .15 * (i % 7 - 3);
+  FitOptions opts;
+  opts.max_components = 2;
+  opts.execution = Execution::serial;
+  opts.posterior_policy = vctk::PosteriorPolicy::terminal;
+  const auto original = vctk::fit_vdp(x, opts);
+  assert_common(original, x.rows());
+  assert(original->model.size() == 2);
+  Eigen::Index large;
+  const double parameter_mass =
+      original->diagnostics.parameter_counts.maxCoeff(&large);
+  opts.pruning_cutoff = 16.;
   bool pruned = false;
-  opts.progress_callback = [&](const vctk::LearnProgress &p) {
+  opts.progress_callback = [&](const vctk::FitProgress &p) {
     pruned |= p.pruned;
     if (p.outer_iteration > 5)
       throw std::logic_error("split and prune did not terminate");
   };
-  const double f = vctk::learnVDP(X, qZ, weights, clusters, vctk::PRIORVAL, opts);
-  assert(pruned && qZ.cols() == 1);
-  assert(clusters.front().getmean().isApprox(mean));
-  assert(clusters.front().getcov().isApprox(covariance));
-  assert_common(qZ, weights, clusters.size(), f);
-  assert(std::abs(weights.getNk().sum() - X.rows()) < 1e-8);
+  const auto fit = vctk::fit_vdp(x, opts);
+  assert_common(fit, x.rows());
+  assert(pruned && fit->model.size() == 1 && fit->responsibilities.isOnes());
+  assert(
+      fit->model.means().row(0).isApprox(original->model.means().row(large)));
+  assert(fit->model.covariances().front().isApprox(
+      original->model.covariances()[large]));
+  assert(std::abs(fit->diagnostics.parameter_counts(0) - parameter_mass) <
+         1.e-8);
+  assert(std::abs(fit->diagnostics.effective_counts(0) - x.rows()) < 1.e-8);
 }
 
-// The first full-data update falls short of accepting this split. The
-// second succeeds with the same two local refinement passes.
-/// @brief Check the historical full-data split budget.
+/// @brief A second full-data evaluation pass accepts the previously rejected
+/// split.
 void test_split_evaluation_schedule() {
-  MatrixXd X(21, 1);
+  MatrixXd x(21, 1);
   for (int i = 0; i < 21; ++i)
-    X(i, 0) = (i < 14 ? -1.3 : 1.3) + .25 * (i % 7 - 3);
-
-  vctk::VbemOptions opts;
-  opts.deterministic = true;
-  opts.max_clusters = 2;
+    x(i, 0) = (i < 14 ? -1.3 : 1.3) + .25 * (i % 7 - 3);
+  FitOptions opts;
+  opts.execution = Execution::serial;
+  opts.max_components = 2;
   opts.split_refine_iters = 2;
-  const auto fit = [&] {
-    distributions::StickBreak weights;
-    std::vector<distributions::GaussWish> clusters;
-    MatrixXd qZ;
-    const double f =
-        vctk::learnVDP(X, qZ, weights, clusters, vctk::PRIORVAL, opts);
-    assert_common(qZ, weights, clusters.size(), f);
-    return clusters.size();
-  };
-  assert(fit() == 1);
+  const auto first = vctk::fit_vdp(x, opts);
+  assert_common(first, x.rows());
+  assert(first->model.size() == 1);
   opts.split_evaluate_iters = 2;
-  assert(fit() == 2);
+  const auto second = vctk::fit_vdp(x, opts);
+  assert_common(second, x.rows());
+  assert(second->model.size() == 2);
 }
 
-/// @brief Reject malformed limits and thresholds.
+/// @brief Reject malformed fit thresholds, priors and budgets.
 void test_invalid_fit_controls() {
-  const auto X = make_gauss_data();
-  distributions::StickBreak weights;
-  std::vector<distributions::GaussWish> clusters;
-  MatrixXd qZ = MatrixXd::Constant(1, 1, 42.);
-  for (const auto value : {std::numeric_limits<double>::quiet_NaN(),
-                           std::numeric_limits<double>::infinity()}) {
-    const auto reject = [&](const vctk::VbemOptions &opts, double prior) {
-      try {
-        (void)vctk::learnVDP(X, qZ, weights, clusters, prior, opts);
-      } catch (const std::invalid_argument &) {
-        assert(qZ.size() == 1 && qZ(0, 0) == 42. && clusters.empty());
-        return;
-      }
-      throw std::logic_error("accepted a nonfinite fitting control");
-    };
-    for (const auto field : {&vctk::VbemOptions::converge,
-                             &vctk::VbemOptions::fenergy_delta,
-                             &vctk::VbemOptions::zero_cutoff,
-                             &vctk::VbemOptions::prune_zero_cutoff,
-                             &vctk::VbemOptions::min_split_improvement}) {
-      vctk::VbemOptions opts;
-      opts.max_vbem_iters = 10;
-      opts.*field = value;
-      reject(opts, vctk::PRIORVAL);
-    }
-    reject({}, value);
-  }
-  vctk::VbemOptions opts;
-  opts.split_evaluate_iters = 0;
-  try {
-    (void)vctk::learnVDP(X, qZ, weights, clusters, vctk::PRIORVAL, opts);
-  } catch (const std::invalid_argument &) {
-    return;
-  }
-  throw std::logic_error("accepted zero split evaluation iterations");
-}
-
-/// @brief Report a failure when sparse selection leaves no component.
-void test_empty_sparse_update() {
-  const auto X = make_gauss_data();
-  distributions::StickBreak weights;
-  std::vector<distributions::GaussWish> clusters;
-  MatrixXd qZ;
-  vctk::VbemOptions opts;
-  opts.sparse = true;
-  opts.zero_cutoff = static_cast<double>(X.rows()) + 1.;
-  try {
-    (void)vctk::learnVDP(X, qZ, weights, clusters, vctk::PRIORVAL, opts);
-  } catch (const vctk::RuntimeError &e) {
-    assert(e.code() == vctk::ErrorCode::NumericalFailure);
-    assert(qZ.size() == 0 && clusters.empty());
-    return;
-  }
-  throw std::logic_error("empty sparse update succeeded");
-}
-
-/// @brief Exercise rollback when all components would be pruned.
-void test_empty_support_preserves_outputs() {
-  const auto X = make_gauss_data();
-  distributions::StickBreak weights;
-  std::vector<distributions::GaussWish> clusters;
-  MatrixXd qZ;
-  vctk::VbemOptions opts;
-  opts.max_clusters = 1;
-  (void)vctk::learnVDP(X, qZ, weights, clusters, vctk::PRIORVAL, opts);
-  const auto before = qZ;
-  const auto old_weights = weights.Elogweight().eval();
-  opts.prune_zero_cutoff = static_cast<double>(X.rows()) + 1.;
-  try {
-    (void)vctk::learnVDP(X, qZ, weights, clusters, vctk::PRIORVAL, opts);
-  } catch (const vctk::RuntimeError &e) {
-    assert(e.code() == vctk::ErrorCode::PruneFailure);
-    assert(e.context().phase == "split_prune");
-    assert(qZ == before && clusters.size() == 1);
-    assert((weights.Elogweight() == old_weights).all());
-    return;
-  }
-  throw std::logic_error("returned empty support");
-}
-
-/// @brief Repeat the same serial fit with independent outputs.
-void test_vdp_deterministic_repeatable() {
-  const MatrixXd X = make_gauss_data();
-
-  distributions::StickBreak w1;
-  distributions::StickBreak w2;
-  std::vector<distributions::GaussWish> c1;
-  std::vector<distributions::GaussWish> c2;
-  MatrixXd q1;
-  MatrixXd q2;
-
-  vctk::VbemOptions opts;
-  opts.max_clusters = 4;
-  opts.max_vbem_iters = 60;
-  opts.split_refine_iters = 12;
-  opts.deterministic = true;
-  opts.n_threads = 4; // ignored under deterministic mode
-
-  const double f1 = vctk::learnVDP(X, q1, w1, c1, vctk::PRIORVAL, opts);
-  const double f2 = vctk::learnVDP(X, q2, w2, c2, vctk::PRIORVAL, opts);
-
-  assert(std::abs(f1 - f2) < 1.0e-9);
-  assert(q1.rows() == q2.rows());
-  assert(q1.cols() == q2.cols());
-  assert((q1 - q2).norm() < 1.0e-9);
-  assert(c1.size() == c2.size());
-}
-
-/// @brief Observe a completed model selection pass.
-void test_progress_callback_invoked() {
-  const MatrixXd X = make_gauss_data();
-  distributions::StickBreak weights;
-  std::vector<distributions::GaussWish> clusters;
-  MatrixXd qZ;
-
-  int calls = 0;
-  int last_clusters = 0;
-  double last_f = std::numeric_limits<double>::quiet_NaN();
-
-  vctk::VbemOptions opts;
-  opts.max_clusters = 4;
-  opts.max_vbem_iters = 40;
-  opts.split_refine_iters = 8;
-  opts.progress_callback = [&](const vctk::LearnProgress &p) {
-    ++calls;
-    last_clusters = p.clusters;
-    last_f = p.free_energy;
+  const auto x = make_gauss_data();
+  const auto reject = [&](const FitOptions &opts) {
+    const auto fit = vctk::fit_vdp(x, opts);
+    assert(!fit && fit.error().code == ErrorCode::InvalidArgument);
   };
-
-  (void)vctk::learnVDP(X, qZ, weights, clusters, vctk::PRIORVAL, opts);
-  assert(calls > 0);
-  assert(last_clusters > 0);
-  assert(std::isfinite(last_f));
+  for (const double value : {std::numeric_limits<double>::quiet_NaN(),
+                             std::numeric_limits<double>::infinity()}) {
+    for (const auto field :
+         {&FitOptions::tolerance, &FitOptions::absolute_tolerance,
+          &FitOptions::fenergy_delta, &FitOptions::zero_cutoff,
+          &FitOptions::pruning_cutoff, &FitOptions::prior_width,
+          &FitOptions::min_split_improvement}) {
+      FitOptions opts;
+      opts.max_iterations = 10;
+      opts.*field = value;
+      reject(opts);
+    }
+  }
+  for (const auto field :
+       {&FitOptions::max_iterations, &FitOptions::max_components,
+        &FitOptions::split_evaluate_iters, &FitOptions::split_refine_iters,
+        &FitOptions::min_split_cluster_obs,
+        &FitOptions::min_split_partition_obs}) {
+    FitOptions opts;
+    opts.*field = 0;
+    reject(opts);
+  }
 }
 
-/// @brief Resolve two separated groups and repeat the fitted assignments.
-void test_vdp_golden_cluster_count() {
-  MatrixXd X(80, 2);
-  for (int i = 0; i < 40; ++i) {
-    X(i, 0) = -5.0 + 0.03 * i;
-    X(i, 1) = -5.0 - 0.02 * i;
-  }
-  for (int i = 0; i < 40; ++i) {
-    X(40 + i, 0) = 5.0 + 0.02 * i;
-    X(40 + i, 1) = 5.0 - 0.03 * i;
-  }
-  distributions::StickBreak w1;
-  distributions::StickBreak w2;
-  std::vector<distributions::GaussWish> c1;
-  std::vector<distributions::GaussWish> c2;
-  MatrixXd q1;
-  MatrixXd q2;
+/// @brief Check sparse activation failures independently of all-component
+/// pruning.
+void test_empty_support() {
+  const auto x = make_gauss_data();
+  FitOptions opts;
+  opts.sparse = true;
+  opts.zero_cutoff = static_cast<double>(x.rows()) + 1.;
+  const auto sparse = vctk::fit_vdp(x, opts);
+  assert(!sparse && sparse.error().code == ErrorCode::NumericalFailure);
 
-  vctk::VbemOptions opts;
-  opts.max_clusters = 4;
-  opts.max_vbem_iters = 80;
+  opts = {};
+  opts.max_components = 1;
+  const auto initial = vctk::fit_vdp(x, opts);
+  assert_common(initial, x.rows());
+  const auto before = initial->responsibilities;
+  const auto expected_logs = initial->diagnostics.expected_log_weights;
+  opts.pruning_cutoff = static_cast<double>(x.rows()) + 1.;
+  const auto pruned =
+      vctk::fit_vdp(x, opts, {.initial = &initial->responsibilities});
+  assert(!pruned && pruned.error().code == ErrorCode::PruneFailure);
+  assert(pruned.error().context &&
+         pruned.error().context->phase == "split_prune");
+  assert(initial->responsibilities == before && initial->model.size() == 1);
+  assert(initial->diagnostics.expected_log_weights == expected_logs);
+}
+
+/// @brief Verify deterministic assignments and energies in independent serial
+/// fits.
+void assert_repeatable(const MatrixXd &x, const FitOptions &opts,
+                       Eigen::Index expected = 0) {
+  const auto a = vctk::fit_vdp(x, opts);
+  const auto b = vctk::fit_vdp(x, opts);
+  assert_common(a, x.rows());
+  assert_common(b, x.rows());
+  assert(a->diagnostics.peak_threads == 1 && b->diagnostics.peak_threads == 1);
+  assert(a->model.size() == b->model.size());
+  if (expected > 0)
+    assert(a->model.size() == expected);
+  assert(std::abs(a->diagnostics.objective - b->diagnostics.objective) < 1.e-9);
+  assert((a->responsibilities - b->responsibilities).norm() < 1.e-9);
+}
+
+/// @brief Verify that serial execution overrides the worker limit and recovers
+/// two groups.
+void test_vdp_repeatability() {
+  FitOptions opts;
+  opts.max_components = 4;
+  opts.max_iterations = 60;
+  opts.split_refine_iters = 12;
+  opts.execution = Execution::serial;
+  opts.n_threads = 4;
+  assert_repeatable(make_gauss_data(), opts);
+
+  MatrixXd x(80, 2);
+  for (int i = 0; i < 40; ++i) {
+    x(i, 0) = -5.0 + 0.03 * i;
+    x(i, 1) = -5.0 - 0.02 * i;
+    x(40 + i, 0) = 5.0 + 0.02 * i;
+    x(40 + i, 1) = 5.0 - 0.03 * i;
+  }
+  opts.max_iterations = 80;
   opts.split_refine_iters = 10;
-  opts.deterministic = true;
-
-  const double f1 = vctk::learnVDP(X, q1, w1, c1, vctk::PRIORVAL, opts);
-  const double f2 = vctk::learnVDP(X, q2, w2, c2, vctk::PRIORVAL, opts);
-  assert(std::isfinite(f1));
-  assert(std::isfinite(f2));
-  assert(c1.size() == 2 && c2.size() == 2);
-  assert(std::abs(f1 - f2) < 1.0e-9);
-  assert((q1 - q2).norm() < 1.0e-9);
+  assert_repeatable(x, opts, 2);
 }
 
-/// @brief Check independent learn calls with concurrent callers.
+/// @brief Verify model-selection events and compare the last one to the
+/// terminal fit.
+void test_progress_callback() {
+  const auto x = make_gauss_data();
+  FitOptions opts;
+  opts.max_components = 4;
+  opts.max_iterations = 40;
+  opts.split_refine_iters = 8;
+  opts.posterior_policy = vctk::PosteriorPolicy::terminal;
+  int calls = 0;
+  vctk::FitProgress last;
+  opts.progress_callback = [&](const vctk::FitProgress &p) {
+    assert(p.outer_iteration == calls);
+    ++calls;
+    last = p;
+  };
+  const auto fit = vctk::fit_vdp(x, opts);
+  assert_common(fit, x.rows());
+  assert(calls > 0 && last.clusters == fit->model.size() && !last.split);
+  assert(last.free_energy == fit->diagnostics.objective);
+  assert(fit->diagnostics.posterior_policy == vctk::PosteriorPolicy::terminal);
+}
+
+/// @brief Check that simultaneous callers own independent results.
 void test_parallel_independent_runs() {
-  auto runner = []() {
-    const MatrixXd X = make_gauss_data();
-    distributions::StickBreak weights;
-    std::vector<distributions::GaussWish> clusters;
-    MatrixXd qZ;
-    vctk::VbemOptions opts;
-    opts.max_clusters = 4;
-    opts.max_vbem_iters = 50;
+  const auto runner = [] {
+    const auto x = make_gauss_data();
+    FitOptions opts;
+    opts.max_components = 4;
+    opts.max_iterations = 50;
     opts.split_refine_iters = 10;
     opts.n_threads = 2;
-    const double f = vctk::learnVDP(X, qZ, weights, clusters, vctk::PRIORVAL, opts);
-    assert(std::isfinite(f));
-    assert(!clusters.empty());
+    assert_common(vctk::fit_vdp(x, opts), x.rows());
   };
-
-  std::thread t1(runner);
-  std::thread t2(runner);
-  std::thread t3(runner);
+  std::thread t1(runner), t2(runner), t3(runner);
   t1.join();
   t2.join();
   t3.join();
 }
 
-/// @brief Check unchanged outputs when an observer interrupts fitting.
-void test_strong_exception_guarantee_on_callback_throw() {
-  const MatrixXd X = make_gauss_data();
-
-  MatrixXd q_before;
-  distributions::StickBreak w_before;
-  std::vector<distributions::GaussWish> c_before;
-  vctk::VbemOptions ok_opts;
-  ok_opts.max_clusters = 4;
-  ok_opts.max_vbem_iters = 50;
-  ok_opts.split_refine_iters = 10;
-  (void)vctk::learnVDP(X, q_before, w_before, c_before, vctk::PRIORVAL, ok_opts);
-
-  MatrixXd q = q_before;
-  distributions::StickBreak w = w_before;
-  std::vector<distributions::GaussWish> c = c_before;
-
-  int error_cb_calls = 0;
-  vctk::VbemOptions bad_opts = ok_opts;
-  bad_opts.progress_callback = [](const vctk::LearnProgress &) {
+/// @brief Keep a previous fit intact when its assignments seed an interrupted
+/// fit.
+void test_observer_failure() {
+  const auto x = make_gauss_data();
+  FitOptions opts;
+  opts.max_components = 4;
+  opts.max_iterations = 50;
+  opts.split_refine_iters = 10;
+  const auto previous = vctk::fit_vdp(x, opts);
+  assert_common(previous, x.rows());
+  const auto q = previous->responsibilities;
+  const auto logs = previous->diagnostics.expected_log_weights;
+  const auto means = previous->model.means();
+  int notifications = 0;
+  opts.progress_callback = [](const vctk::FitProgress &) {
     throw std::runtime_error("intentional callback failure");
   };
-  bad_opts.error_callback = [&](const vctk::ErrorContext &ctx) {
-    ++error_cb_calls;
-    assert(ctx.algorithm == "learnVDP");
-    assert(ctx.phase == "progress_callback");
+  opts.error_callback = [&](const vctk::ErrorContext &context) {
+    ++notifications;
+    assert(context.algorithm == "fit_vdp");
+    assert(context.phase == "progress_callback");
+    throw std::runtime_error("secondary observer failure");
   };
-
-  bool threw = false;
-  try {
-    (void)vctk::learnVDP(X, q, w, c, vctk::PRIORVAL, bad_opts);
-  } catch (const vctk::RuntimeError &e) {
-    assert(e.code() == vctk::ErrorCode::CallbackFailure);
-    threw = true;
-  }
-  assert(threw);
-  assert(error_cb_calls > 0);
-
-  assert(q.rows() == q_before.rows());
-  assert(q.cols() == q_before.cols());
-  assert((q - q_before).norm() < 1.0e-12);
-
-  const Eigen::ArrayXd ew = w.Elogweight();
-  const Eigen::ArrayXd ew_before = w_before.Elogweight();
-  assert(ew.size() == ew_before.size());
-  assert((ew - ew_before).matrix().norm() < 1.0e-12);
-  assert(c.size() == c_before.size());
+  const auto interrupted =
+      vctk::fit_vdp(x, opts, {.initial = &previous->responsibilities});
+  assert(!interrupted &&
+         interrupted.error().code == ErrorCode::CallbackFailure);
+  const auto &error = interrupted.error();
+  assert(notifications == 1 && error.context);
+  assert(error.context->algorithm == "fit_vdp");
+  assert(error.context->phase == "progress_callback");
+  assert(error.message.contains("intentional callback failure"));
+  assert(previous->responsibilities == q);
+  assert(previous->diagnostics.expected_log_weights == logs);
+  assert(previous->model.means() == means);
 }
 
 } // namespace
 
-/// @brief Run the transactional learner tests.
+/// @brief Run the batch fitting tests.
 int main() {
+  test_learners();
+  test_uncertain_observations();
+  test_invalid_data();
   test_split_evaluation_schedule();
   test_invalid_fit_controls();
   test_partial_pruning_preserves_probabilities();
-  test_empty_sparse_update();
-  test_empty_support_preserves_outputs();
-  test_vdp();
-  test_uncertain_observations();
-  test_vdp_threads_option();
-  test_bgmm();
-  test_dgmm();
-  test_bemm();
-  test_bemm_rejects_negative_data();
-  test_vdp_rejects_nonfinite_data();
-  test_vdp_deterministic_repeatable();
-  test_progress_callback_invoked();
-  test_vdp_golden_cluster_count();
+  test_empty_support();
+  test_vdp_repeatability();
+  test_progress_callback();
   test_parallel_independent_runs();
-  test_strong_exception_guarantee_on_callback_throw();
-
-  std::cout << "All vctk algorithm tests passed\n";
-  return 0;
+  test_observer_failure();
+  std::cout << "All VCTK algorithm tests passed\n";
 }

@@ -13,15 +13,15 @@
 #include <functional>
 #include <stdexcept>
 #include <utility>
-#include <vector>
 
 #include <Eigen/Core>
 
-#include "vctk.hpp"
+#include <vctk/inference/fit.hpp>
 
 namespace {
 
-/// @brief Write a bounded diagnostic including a trailing NUL when space allows.
+/// @brief Write a bounded diagnostic including a trailing NUL when space
+/// allows.
 void write_error(char *out, const int cap, const char *msg) {
   if (out == nullptr || cap <= 0) {
     return;
@@ -46,9 +46,6 @@ int run_with_status(char *error_message_out, const int error_message_capacity,
   } catch (const std::invalid_argument &e) {
     write_error(error_message_out, error_message_capacity, e.what());
     return VCTK_STATUS_INVALID_ARGUMENT;
-  } catch (const vctk::RuntimeError &e) {
-    write_error(error_message_out, error_message_capacity, e.what());
-    return VCTK_STATUS_RUNTIME_ERROR;
   } catch (const std::runtime_error &e) {
     write_error(error_message_out, error_message_capacity, e.what());
     return VCTK_STATUS_RUNTIME_ERROR;
@@ -65,19 +62,20 @@ int run_with_status(char *error_message_out, const int error_message_capacity,
 } // namespace
 
 vctk_vbem_options_c vctk_default_options(void) {
-  const vctk::VbemOptions o;
-  return {o.max_vbem_iters,
+  const vctk::FitOptions o;
+  // Preserve the C ABI and its unlimited default iteration budget.
+  return {-1,
           o.split_refine_iters,
-          o.max_clusters,
+          o.max_components,
           o.n_threads,
           o.min_split_cluster_obs,
           o.min_split_partition_obs,
-          o.converge,
+          o.tolerance,
           o.fenergy_delta,
           o.zero_cutoff,
-          o.prune_zero_cutoff,
+          o.pruning_cutoff,
           o.min_split_improvement,
-          o.deterministic,
+          o.execution == vctk::Execution::serial,
           o.sparse};
 }
 
@@ -108,40 +106,43 @@ int vctk_learn_vdp_labels(const double *x_row_major, const int n, const int d,
     if (!std::isfinite(opts->prune_zero_cutoff) ||
         !std::isfinite(opts->min_split_improvement))
       throw std::invalid_argument("Split and pruning controls must be finite");
-    vctk::VbemOptions cpp_opts;
-    cpp_opts.max_vbem_iters = opts->max_vbem_iters;
+    vctk::FitOptions cpp_opts;
+    cpp_opts.posterior_policy = vctk::PosteriorPolicy::terminal;
+    cpp_opts.max_iterations = opts->max_vbem_iters;
     cpp_opts.split_refine_iters = opts->split_refine_iters;
-    cpp_opts.max_clusters = opts->max_clusters;
+    cpp_opts.max_components = opts->max_clusters;
     cpp_opts.n_threads = opts->n_threads;
-    cpp_opts.min_split_cluster_obs =
-        (opts->min_split_cluster_obs > 0) ? opts->min_split_cluster_obs : 4;
-    cpp_opts.min_split_partition_obs =
-        (opts->min_split_partition_obs > 0) ? opts->min_split_partition_obs : 2;
-    cpp_opts.converge = opts->converge;
+    if (opts->min_split_cluster_obs > 0)
+      cpp_opts.min_split_cluster_obs = opts->min_split_cluster_obs;
+    if (opts->min_split_partition_obs > 0)
+      cpp_opts.min_split_partition_obs = opts->min_split_partition_obs;
+    cpp_opts.tolerance = opts->converge;
     cpp_opts.fenergy_delta = opts->fenergy_delta;
     cpp_opts.zero_cutoff = opts->zero_cutoff;
-    cpp_opts.prune_zero_cutoff =
-        (opts->prune_zero_cutoff > 0.0) ? opts->prune_zero_cutoff : 0.1;
-    cpp_opts.min_split_improvement = (opts->min_split_improvement >= 0.0)
-                                         ? opts->min_split_improvement
-                                         : 1.0e-5;
-    cpp_opts.deterministic = (opts->deterministic != 0);
+    if (opts->prune_zero_cutoff > 0)
+      cpp_opts.pruning_cutoff = opts->prune_zero_cutoff;
+    if (opts->min_split_improvement >= 0.)
+      cpp_opts.min_split_improvement = opts->min_split_improvement;
+    if (opts->deterministic)
+      cpp_opts.execution = vctk::Execution::serial;
     cpp_opts.sparse = (opts->sparse != 0);
 
-    Eigen::MatrixXd qZ;
-    distributions::StickBreak weights;
-    std::vector<distributions::GaussWish> clusters;
-
-    const double F =
-        vctk::learnVDP(X, qZ, weights, clusters, vctk::PRIORVAL, cpp_opts);
+    auto fit = vctk::fit_vdp(X, cpp_opts);
+    if (!fit) {
+      write_error(error_message_out, error_message_capacity,
+                  fit.error().message.c_str());
+      return fit.error().code == vctk::ErrorCode::InvalidArgument
+                 ? VCTK_STATUS_INVALID_ARGUMENT
+                 : VCTK_STATUS_RUNTIME_ERROR;
+    }
 
     for (int i = 0; i < n; ++i) {
       Eigen::Index idx = 0;
-      (void)qZ.row(i).maxCoeff(&idx);
+      (void)fit->responsibilities.row(i).maxCoeff(&idx);
       labels_out[i] = static_cast<int>(idx);
     }
-    *n_clusters_out = static_cast<int>(clusters.size());
-    *free_energy_out = F;
+    *n_clusters_out = static_cast<int>(fit->model.size());
+    *free_energy_out = fit->diagnostics.objective;
     return VCTK_STATUS_OK;
   });
 }

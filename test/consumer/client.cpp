@@ -4,22 +4,23 @@
  * interface.
  * @author Watson
  */
-#include <vctk.hpp>
 #include <vctk/vctk.hpp>
+
+#if __has_include(<vctk.hpp>)
+#error "The installed package must expose only the modern VCTK fitting API"
+#endif
 
 #include <cmath>
 #include <numbers>
+#include <vector>
 
-/// Exercise AEST's installed uncertainty interface alongside the value API.
+/// @brief Exercise observation covariances and the installed posterior
+/// observer.
 bool check_uncertain_fit(const Eigen::MatrixXd &x) {
   std::vector<Eigen::MatrixXd> cov(x.rows(),
                                    Eigen::MatrixXd::Constant(1, 1, .2));
-  Eigen::MatrixXd q;
-  distributions::StickBreak weights;
-  std::vector<distributions::GaussWish> components;
-  vctk::VbemOptions options;
-  options.max_clusters = 1;
-  options.posterior_policy = vctk::PosteriorPolicy::consistent;
+  vctk::FitOptions options;
+  options.max_components = 1;
   bool captured = false;
   options.posterior_callback = [&](const vctk::PosteriorSnapshot &s) {
     captured = s.responsibilities.rows() == x.rows() &&
@@ -27,13 +28,14 @@ bool check_uncertain_fit(const Eigen::MatrixXd &x) {
                s.effective_counts.size() == 1 &&
                s.effective_counts(0) == x.rows();
   };
-  const double f =
-      vctk::learnVDPUncertain(x, cov, q, weights, components, 1., options);
-  return captured && std::isfinite(f) && components.size() == 1 &&
-         q.rows() == x.rows() && q.cols() == 1 && q.isOnes();
+  const auto fit = vctk::fit_vdp(x, options, {.covariances = cov});
+  return fit && captured && std::isfinite(fit->diagnostics.objective) &&
+         fit->model.size() == 1 && fit->responsibilities.rows() == x.rows() &&
+         fit->responsibilities.cols() == 1 && fit->responsibilities.isOnes();
 }
 
-/// Exercise both fit interfaces and the log density of a standard normal.
+/// @brief Check point and uncertain fits and the log density of a standard
+/// normal.
 int main() {
   Eigen::MatrixXd samples(3, 1);
   samples << -1., 0., 1.;

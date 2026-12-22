@@ -96,14 +96,24 @@ void test_uncertain_observations() {
   const std::vector<MatrixXd> zeros(3, MatrixXd::Zero(2, 2));
   assert(plain.Eloglike(x, zeros) == point);
   try {
-    (void)plain.Eloglike(x, std::span(corrections).first(2));
+    (void)plain.Eloglike(
+        x, std::vector<MatrixXd>(corrections.begin(), corrections.begin() + 2));
   } catch (const std::invalid_argument &) {
     return;
   }
   throw std::logic_error("accepted missing covariance");
 }
 
-/// @brief Preserve the checked vector API, including calls with empty braces.
+/// @brief Prevent callers from bypassing validation with an unchecked span.
+template <typename C>
+concept UncheckedBatch =
+    requires(C c, VectorXd q, MatrixXd x, std::span<const MatrixXd> batch) {
+      c.addobs(q, x, batch);
+      c.Eloglike(x, batch);
+    };
+static_assert(!UncheckedBatch<distributions::GaussWish>);
+
+/// @brief Direct callers must validate every uncertain observation.
 void test_checked_uncertainty() {
   using distributions::GaussWish;
   using X = Eigen::Ref<const MatrixXd>;
@@ -130,8 +140,8 @@ void test_checked_uncertainty() {
   (component.*add)(q, x, valid);
   component.update();
   const MatrixXd before = component.getcov();
-  assert((component.*score)(x, valid) ==
-         component.Eloglike(x, std::span<const MatrixXd>(valid)));
+  const auto scores = (component.*score)(x, valid);
+  assert(scores.allFinite() && scores(0) == component.Eloglike(x)(0));
   const auto invalid = [&](const MatrixXd &data, const Cov &cov) {
     rejects([&] { validate(data, cov); });
     rejects([&] { (component.*add)(q, data, cov); });
@@ -159,13 +169,6 @@ void test_checked_uncertainty() {
   rejects([&] { component.addobs(bad.col(0), x, valid); });
   component.update();
   assert(component.getN() == 2. && component.getcov() == before);
-
-  // The solver passes a typed empty span for point observations.
-  GaussWish point(1., 2);
-  const std::span<const MatrixXd> none;
-  point.addobs(q, x, none);
-  point.update();
-  assert(point.Eloglike(x, none) == point.Eloglike(x));
 }
 
 /// @brief Verify small scatter against a large offset and across multiple

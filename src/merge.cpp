@@ -3,8 +3,7 @@
  * @brief Batch matching, effective counts and Gaussian moment pooling.
  * @author Watson
  */
-#include "merge.hpp"
-#include "vctk.hpp"
+#include <merge.hpp>
 
 #include <algorithm>
 #include <cmath>
@@ -47,10 +46,7 @@ void validate_alpha(const double alpha) {
 
 MatrixXd make_pd(MatrixXd cov) {
   if (!cov.allFinite())
-    throw vctk::RuntimeError(vctk::ErrorCode::NumericalFailure,
-                             vctk::ErrorContext{"mergeMixtureModel", "make_pd",
-                                                -1, 0, 0.0,
-                                                "nonfinite covariance"});
+    throw std::runtime_error("Nonfinite covariance during merge");
   cov = (0.5 * cov + 0.5 * cov.transpose()).eval();
   double jitter = kReg;
   for (int i = 0; i < 6; ++i) {
@@ -61,10 +57,7 @@ MatrixXd make_pd(MatrixXd cov) {
     cov.diagonal().array() += jitter;
     jitter *= 10.0;
   }
-  throw vctk::RuntimeError(
-      vctk::ErrorCode::NumericalFailure,
-      vctk::ErrorContext{"mergeMixtureModel", "make_pd", -1, 0, 0.0,
-                         "failed to regularize covariance to SPD"});
+  throw std::runtime_error("Failed to regularize covariance during merge");
 }
 
 double stable_mahal_sq(const RowVectorXd &delta, const MatrixXd &cov) {
@@ -104,16 +97,6 @@ void set_mass(MixtureComponent &c, double count) {
     throw std::invalid_argument("Invalid or overflowing component count");
   c.effective_count = count;
   c.component_obs = static_cast<int>(std::lround(count));
-}
-
-MixtureComponent from_current_component(const distributions::GaussWish &cluster,
-                                        const int data_cardinality) {
-  MixtureComponent c;
-  c.total_obs = data_cardinality;
-  set_mass(c, cluster.getN());
-  c.mean = cluster.getmean();
-  c.cov = make_pd(cluster.getcov());
-  return c;
 }
 
 MixtureComponent combine_components(const MixtureComponent &prior,
@@ -250,30 +233,41 @@ pruneMixtureModel(std::vector<MixtureComponent> gmm,
 
 std::vector<MixtureComponent>
 mergeMixtureModel(Eigen::Ref<const MatrixXd> data,
-                  Eigen::Ref<const MatrixXd> qZ,
                   const std::vector<MixtureComponent> &prior_model,
-                  const std::vector<distributions::GaussWish> &curr_model,
-                  const distributions::StickBreak & /*curr_weight*/,
-                  const double alpha, const std::size_t trunc_level) {
+                  const GaussianFit &fit, const double alpha,
+                  const std::size_t trunc_level) {
   validate_alpha(alpha);
   if (data.rows() <= 0 || data.cols() <= 0) {
     throw std::invalid_argument("data must be non-empty");
   }
+  const auto &model = fit.model;
+  const auto &counts = fit.diagnostics.parameter_counts;
   if (data.rows() > std::numeric_limits<int>::max() ||
-      qZ.rows() != data.rows() ||
-      static_cast<std::size_t>(qZ.cols()) != curr_model.size())
-    throw std::invalid_argument("Invalid data or assignment shape for merge");
-  if (!data.allFinite() || !qZ.allFinite())
-    throw std::invalid_argument("data/qZ contain NaN or Inf values");
+      model.dimension() != data.cols() || model.size() < 1 ||
+      fit.responsibilities.rows() != data.rows() ||
+      fit.responsibilities.cols() != model.size() ||
+      counts.size() != model.size())
+    throw std::invalid_argument(
+        "Inconsistent batch and fit dimensions for merge");
+  if (!data.allFinite() || !fit.responsibilities.allFinite())
+    throw std::invalid_argument("Nonfinite observations or responsibilities");
+  if (!counts.allFinite() || (counts.array() < 0.0).any())
+    throw std::invalid_argument("Invalid parameter counts for merge");
 
   std::vector<MixtureComponent> current;
-  current.reserve(curr_model.size());
-  for (const auto &c : curr_model) {
-    if (c.getmean().size() != data.cols())
-      throw std::invalid_argument("component dimension differs from the batch");
-    if (c.getN() < 2.0)
+  current.reserve(static_cast<std::size_t>(model.size()));
+  for (Index k = 0; k < model.size(); ++k) {
+    if (counts(k) < 2.0)
       continue;
-    current.push_back(from_current_component(c, static_cast<int>(data.rows())));
+    auto &component = current.emplace_back();
+    component.total_obs = static_cast<int>(data.rows());
+    set_mass(component, counts(k));
+    component.mean = model.means().row(k);
+    // Materialize only retained components of a compact diagonal fit.
+    if (model.is_diagonal())
+      component.cov = model.diagonal_variances().row(k).asDiagonal();
+    else
+      component.cov = model.covariances()[static_cast<std::size_t>(k)];
   }
 
   if (prior_model.empty())
@@ -380,10 +374,7 @@ ObservationModel getMixtureComponent(const std::vector<MixtureComponent> &gmm,
   }
 
   if (best_idx < 0) {
-    throw vctk::RuntimeError(
-        vctk::ErrorCode::NumericalFailure,
-        vctk::ErrorContext{"getMixtureComponent", "selection", -1, 0, 0.0,
-                           "failed to select a mixture component"});
+    throw std::runtime_error("Failed to select a mixture component");
   }
 
   return ObservationModel{gmm[static_cast<std::size_t>(best_idx)], best_score};

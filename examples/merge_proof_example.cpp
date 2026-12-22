@@ -5,14 +5,15 @@
  */
 #include <Eigen/Core>
 
-#include <cmath>
+#include <algorithm>
 #include <limits>
 #include <random>
 #include <spdlog/spdlog.h>
+#include <stdexcept>
 #include <vector>
 
-#include "merge.hpp"
-#include "vctk.hpp"
+#include <merge.hpp>
+#include <vctk/vctk.hpp>
 
 namespace {
 
@@ -70,28 +71,20 @@ int main() {
     const Eigen::MatrixXd X1 = make_batch(batch1_means, 160, 123);
     const Eigen::MatrixXd X2 = make_batch(batch2_means, 140, 456);
 
-    vctk::VbemOptions opts;
-    opts.posterior_policy = vctk::PosteriorPolicy::consistent;
-    opts.max_clusters = 8;
-    opts.max_vbem_iters = 120;
-    opts.split_refine_iters = 15;
+    vctk::FitOptions opts;
+    opts.max_components = 8;
+    opts.max_iterations = 120;
+    const auto first = vctk::fit_vdp(X1, opts);
+    if (!first)
+      throw std::runtime_error(first.error().message);
+    const auto second = vctk::fit_vdp(X2, opts);
+    if (!second)
+      throw std::runtime_error(second.error().message);
 
-    Eigen::MatrixXd qZ1;
-    Eigen::MatrixXd qZ2;
-    distributions::StickBreak w1;
-    distributions::StickBreak w2;
-    std::vector<distributions::GaussWish> c1;
-    std::vector<distributions::GaussWish> c2;
-
-    (void)vctk::learnVDP(X1, qZ1, w1, c1, vctk::PRIORVAL, opts);
-    (void)vctk::learnVDP(X2, qZ2, w2, c2, vctk::PRIORVAL, opts);
-
-    const auto prior =
-        vctk::merge::mergeMixtureModel(X1, qZ1, {}, c1, w1, 0.05, 16);
-    const auto curr =
-        vctk::merge::mergeMixtureModel(X2, qZ2, {}, c2, w2, 0.05, 16);
+    const auto prior = vctk::merge::mergeMixtureModel(X1, {}, *first, 0.05, 16);
+    const auto curr = vctk::merge::mergeMixtureModel(X2, {}, *second, 0.05, 16);
     const auto merged =
-        vctk::merge::mergeMixtureModel(X2, qZ2, prior, c2, w2, 0.05, 16);
+        vctk::merge::mergeMixtureModel(X2, prior, *second, 0.05, 16);
 
     int overlap_matches = 0;
     for (const auto &cur : curr) {

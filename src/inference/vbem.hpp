@@ -9,6 +9,7 @@
 #include "probabilities.hpp"
 #include <cmath>
 #include <concepts>
+#include <distributions.hpp>
 #include <limits>
 #include <optional>
 
@@ -23,6 +24,14 @@ struct Batch {
   Eigen::Ref<const MatrixXd> x;
   std::span<const double> weights;
   std::span<const MatrixXd> covariance;
+  // Only validated batches may take the fast path through Gaussian kernels.
+  void accumulate(distributions::GaussWish &component,
+                  Eigen::Ref<const VectorXd> q) const {
+    component.addobs_validated(q, x, covariance);
+  }
+  VectorXd score(const distributions::GaussWish &component) const {
+    return component.eloglike_validated(x, covariance);
+  }
   double mass(Index i) const { return weights.empty() ? 1. : weights[i]; }
   auto frequencies() const {
     return Eigen::Map<const VectorXd>(weights.data(), x.rows());
@@ -48,7 +57,7 @@ concept Component = requires(C &c, const MatrixXd &x, const VectorXd &q) {
 template <Component C>
 VectorXd likelihood(const C &component, const Batch &data) {
   if constexpr (std::same_as<C, distributions::GaussWish>)
-    return component.Eloglike(data.x, data.covariance);
+    return data.score(component);
   else
     return component.Eloglike(data.x);
 }
@@ -65,7 +74,7 @@ struct Workspace {
 /// accumulator.
 template <class W, Component C>
 void maximize(const Batch &data, const MatrixXd &q, W &w, std::vector<C> &c,
-              const VbemOptions &opts, const Executor &executor,
+              const FitOptions &opts, const Executor &executor,
               bool fit_all = false) {
   const ArrayXd nk = data.counts(q);
   w.update(nk);
@@ -75,7 +84,7 @@ void maximize(const Batch &data, const MatrixXd &q, W &w, std::vector<C> &c,
     if (fit_all || !opts.sparse || nk(k) >= opts.zero_cutoff) {
       auto add = [&](Eigen::Ref<const VectorXd> mass) {
         if constexpr (std::same_as<C, distributions::GaussWish>)
-          component.addobs(mass, data.x, data.covariance);
+          data.accumulate(component, mass);
         else
           component.addobs(mass, data.x);
       };
@@ -91,7 +100,7 @@ void maximize(const Batch &data, const MatrixXd &q, W &w, std::vector<C> &c,
 /// @brief Evaluate one E step. Each score is shifted and exponentiated once.
 template <class W, Component C>
 double expectation(const Batch &data, MatrixXd &q, const W &w,
-                   const std::vector<C> &c, const VbemOptions &opts,
+                   const std::vector<C> &c, const FitOptions &opts,
                    const Executor &executor, Workspace &work) {
   const auto &logs = w.Elogweight();
   if (opts.sparse && (w.getNk() < opts.zero_cutoff).all())
@@ -144,9 +153,10 @@ double energy(const W &w, const std::vector<C> &c, double latent) {
 /// entropy.
 template <class W, Component C>
 double finalize(const Batch &data, const MatrixXd &q, W &w, std::vector<C> &c,
-                const VbemOptions &opts, const Executor &executor) {
-  // Sparse activation controls the search. Every retained assignment contributes
-  // to its reported posterior, even if the last E step crossed zero_cutoff.
+                const FitOptions &opts, const Executor &executor) {
+  // Sparse activation controls the search. Every retained assignment
+  // contributes to its reported posterior, even if the last E step crossed
+  // zero_cutoff.
   maximize(data, q, w, c, opts, executor, /*fit_all=*/true);
   VectorXd contributions(q.cols());
   executor.each(q.cols(), data.x.size(), [&](Index k) {
@@ -172,43 +182,45 @@ struct Failure {
 /// @brief Immutable controls and per-fit accounting shared by main and
 /// candidate fits.
 struct Solver {
-  double prior;
-  const VbemOptions &options;
+  const FitOptions &options;
   FitDiagnostics &report;
-  bool record;
   Executor executor{options, report};
   int pass{};
 
   template <class W, Component C>
   double iterate(const Batch &data, MatrixXd &q, W &w, std::vector<C> &c,
                  int limit, Workspace &work, bool main_fit) const {
-    c.assign(q.cols(), C(prior, data.x.cols()));
+    c.assign(q.cols(), C(options.prior_width, data.x.cols()));
     double previous = std::numeric_limits<double>::infinity();
     for (std::size_t i = 1;; ++i) {
       maximize(data, q, w, c, options, executor);
-      if (main_fit && options.posterior_callback)
-        work.parameter_q = q;
+      if (main_fit && options.posterior_callback) {
+        // The E step overwrites every entry. Keep the M-step input by
+        // exchanging buffers instead of copying N by K entries per iteration.
+        work.parameter_q.swap(q);
+        q.resize(data.x.rows(), static_cast<Index>(c.size()));
+      }
       const double latent = expectation(data, q, w, c, options, executor, work);
       if (auto checked = validate_assignments(q, work.sums); !checked)
         throw Failure{main_fit ? checked.error().code : ErrorCode::SplitFailure,
-                      checked.error().message + " (vbem_iter=" +
-                          std::to_string(i - 1) + ")",
+                      checked.error().message +
+                          " (vbem_iter=" + std::to_string(i - 1) + ")",
                       main_fit ? std::optional{latent} : std::nullopt};
       const double f = energy(w, c, latent);
       ++report.iterations;
-      if (main_fit && record)
+      if (main_fit && options.record_history)
         report.history.push_back({pass, static_cast<int>(q.cols()), f});
       if (i > 1) {
         const double delta = f - previous;
         const double scale = std::abs(previous);
         if (delta > options.absolute_tolerance + options.fenergy_delta * scale)
-          throw Failure{main_fit ? ErrorCode::FreeEnergyIncrease
-                                 : ErrorCode::SplitFailure,
-                        "Free energy increase (vbem_iter=" +
-                            std::to_string(i - 1) + ")",
-                        main_fit ? std::optional{f} : std::nullopt};
+          throw Failure{
+              main_fit ? ErrorCode::FreeEnergyIncrease
+                       : ErrorCode::SplitFailure,
+              "Free energy increase (vbem_iter=" + std::to_string(i - 1) + ")",
+              main_fit ? std::optional{f} : std::nullopt};
         if (std::abs(delta) <=
-            options.absolute_tolerance + options.converge * scale) {
+            options.absolute_tolerance + options.tolerance * scale) {
           if (main_fit)
             report.converged = true;
           return f;

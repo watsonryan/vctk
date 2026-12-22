@@ -56,6 +56,126 @@ class PythonAdapter(unittest.TestCase):
         with self.assertRaises(ValueError):
             vctk.fit_dgmm(samples, options, initial=np.zeros((2, 1)))
 
+    def test_search_controls(self):
+        options = vctk.FitOptions()
+        self.assertEqual(options.posterior_policy, vctk.PosteriorPolicy.consistent)
+        self.assertFalse(options.verbose)
+        samples = np.array([[-1.], [2.]])
+        for field, invalid in (("min_split_cluster_obs", 1), ("min_split_partition_obs", 0),
+                               ("fenergy_delta", -1.), ("absolute_tolerance", -1.),
+                               ("zero_cutoff", 0.)):
+            with self.subTest(field=field):
+                default = getattr(options, field)
+                setattr(options, field, invalid)
+                with self.assertRaises(ValueError):
+                    vctk.fit_vdp(samples, options)
+                setattr(options, field, default)
+        options.sparse = True
+        options.zero_cutoff = len(samples) + 1.
+        with self.assertRaises(RuntimeError):
+            vctk.fit_vdp(samples, options)
+
+    def test_terminal_pruning(self):
+        samples = np.array([[(-1. if i < 28 else 1.) + .15 * (i % 7 - 3)] for i in range(40)])
+        options = vctk.FitOptions()
+        options.execution = vctk.Execution.serial
+        options.max_components = 2
+        options.posterior_policy = vctk.PosteriorPolicy.terminal
+        reference = vctk.fit_vdp(samples, options)
+        progress = []
+        options.progress_callback = progress.append
+        options.pruning_cutoff = 16.
+        info = vctk.fit_vdp(samples, options).diagnostics
+        self.assertEqual(info.posterior_policy, vctk.PosteriorPolicy.terminal)
+        self.assertTrue(progress[0].split)
+        self.assertTrue(progress[-1].pruned)
+        self.assertIsInstance(progress[-1], vctk.FitProgress)
+        self.assertEqual(progress[-1].clusters, 1)
+        self.assertEqual(progress[-1].free_energy, info.objective)
+        self.assertEqual([p.outer_iteration for p in progress], list(range(len(progress))))
+        np.testing.assert_allclose(info.effective_counts, [40.])
+        np.testing.assert_allclose(info.parameter_counts,
+                                   [reference.diagnostics.parameter_counts.max()])
+        self.assertTrue(np.isfinite(info.expected_log_weights).all())
+
+    def test_snapshot_ownership(self):
+        samples = np.array([[-1., .25], [2., 3.]])
+        options = vctk.FitOptions()
+        options.max_components = 1
+        snapshots = []
+
+        def detach_observers(event):
+            # Changing the caller's options affects only subsequent fits.
+            options.progress_callback = None
+            options.posterior_callback = None
+
+        options.progress_callback = detach_observers
+        options.posterior_callback = snapshots.append
+        fitted = vctk.fit_vdp(samples, options, weights=[1., 2.])
+        self.assertIsNone(options.posterior_callback)
+        self.assertEqual(len(snapshots), 1)
+        snapshot = snapshots.pop()
+        self.assertIsInstance(snapshot, vctk.PosteriorSnapshot)
+        self.assertAlmostEqual(snapshot.objective, fitted.objective)
+        np.testing.assert_allclose(snapshot.effective_counts, [3.])
+        np.testing.assert_allclose(snapshot.means, fitted.model.means)
+        np.testing.assert_allclose(snapshot.covariances, fitted.model.covariances)
+        np.testing.assert_allclose(snapshot.parameter_responsibilities, np.ones((2, 1)))
+        assignments = snapshot.responsibilities
+        del snapshot, fitted
+        options.posterior_callback = snapshots.append
+        with self.assertRaises(ValueError):
+            vctk.fit_dgmm(samples, options)
+        options.sparse = True
+        with self.assertRaises(ValueError):
+            vctk.fit_vdp(samples, options)
+        options.sparse = False
+        options.posterior_policy = vctk.PosteriorPolicy.terminal
+        with self.assertRaises(ValueError):
+            vctk.fit_vdp(samples, options)
+        options.posterior_callback = None
+        self.assertIsNone(options.posterior_callback)
+        vctk.fit_vdp(samples, options)
+        self.assertFalse(snapshots)
+        np.testing.assert_array_equal(assignments, np.ones((2, 1)))
+
+    def test_callback_failures(self):
+        samples = np.array([[-1.], [2.]])
+        options = vctk.FitOptions()
+        errors = []
+
+        def observe(context):
+            errors.append(context)
+            raise ValueError("secondary failure")
+
+        def cancel(event):
+            raise LookupError("requested cancellation")
+
+        options.error_callback = observe
+        self.assertIs(options.error_callback, observe)
+        with self.assertRaises(ValueError):
+            vctk.fit_dgmm(samples, options, weights=[-1., 1.])
+        self.assertEqual(errors[-1].phase, "validation")
+        for fit, field in ((vctk.fit_dgmm, "progress_callback"),
+                           (vctk.fit_vdp, "posterior_callback")):
+            with self.subTest(field=field):
+                setattr(options, field, cancel)
+                with self.assertRaisesRegex(RuntimeError, "requested cancellation"):
+                    fit(samples, options)
+                error = errors[-1]
+                self.assertIsInstance(error, vctk.ErrorContext)
+                self.assertEqual(error.algorithm, fit.__name__)
+                self.assertEqual(error.phase, field)
+                self.assertEqual(error.clusters, 1)
+                self.assertGreaterEqual(error.outer_iteration, 0)
+                self.assertTrue(np.isfinite(error.free_energy))
+                self.assertIn("requested cancellation", error.message)
+                setattr(options, field, None)
+                info = fit(samples, options).diagnostics
+                self.assertEqual(info.posterior_policy, vctk.PosteriorPolicy.consistent)
+                np.testing.assert_allclose(info.parameter_counts, info.effective_counts)
+        self.assertEqual(len(errors), 3)
+
     def test_diagonal_model(self):
         weights = np.array([1.0, 3.0])
         means = np.array([[0.0, 1.0], [2.0, -1.0]])

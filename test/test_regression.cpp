@@ -5,16 +5,12 @@
  * @author Watson
  */
 #include <cmath>
-#include <iomanip>
 #include <iostream>
-#include <probutils.hpp>
+#include <merge.hpp>
 #include <string_view>
-#include <vctk.hpp>
-#include <vctk/inference/fit.hpp>
-#include <vector>
+#include <vctk/vctk.hpp>
 
 using Eigen::MatrixXd;
-using Eigen::VectorXd;
 
 /// @brief A weighted projection must propose the same split as the repeated
 /// rows.
@@ -63,43 +59,42 @@ int exponential_overflow() {
 /// @brief A retained component crossing below the sparse threshold must be
 /// refit.
 int sparse_consistency() {
-  MatrixXd x(40, 1), q, dense_q;
+  MatrixXd x(40, 1);
   for (int i = 0; i < 40; ++i)
     x(i, 0) = (i < 38 ? -1.5 : 1.5) + .2 * (i % 7 - 3);
-  vctk::VbemOptions o;
-  o.max_clusters = 2;
-  o.max_vbem_iters = 1;
+  vctk::FitOptions o;
+  o.max_components = 2;
+  o.max_iterations = 1;
   o.split_refine_iters = 1;
-  o.deterministic = true;
-  o.posterior_policy = vctk::PosteriorPolicy::consistent;
-  distributions::StickBreak weights;
-  std::vector<distributions::GaussWish> c;
-  const auto dense_f = vctk::learnVDP(x, dense_q, weights, c, 1., o);
+  o.execution = vctk::Execution::serial;
+  const auto dense = vctk::fit_vdp(x, o);
   o.sparse = true;
   o.zero_cutoff = 3.47673;
-  const auto f = vctk::learnVDP(x, q, weights, c, 1., o);
-  if (c.size() != 2 || !q.isApprox(dense_q) ||
-      weights.getNk().minCoeff() >= o.zero_cutoff)
+  const auto sparse = vctk::fit_vdp(x, o);
+  if (!dense || !sparse || sparse->model.size() != 2 ||
+      !sparse->responsibilities.isApprox(dense->responsibilities) ||
+      sparse->diagnostics.effective_counts.minCoeff() >= o.zero_cutoff)
     return 1;
+  const auto &q = sparse->responsibilities;
+  const auto &report = sparse->diagnostics;
+  const double difference = report.objective - dense->diagnostics.objective;
   std::cout << "Sparse assignment counts=" << q.colwise().sum()
-            << " posterior counts=" << c[0].getN() << " " << c[1].getN()
-            << " objective difference=" << f - dense_f << '\n';
+            << " posterior counts=" << report.parameter_counts.transpose()
+            << " objective difference=" << difference << '\n';
   for (int k = 0; k < 2; ++k) {
     const double mass = q.col(k).sum();
-    if (std::abs(c[k].getN() - mass) > 1.e-10 ||
-        std::abs(weights.getNk()(k) - mass) > 1.e-10)
+    if (std::abs(report.parameter_counts(k) - mass) > 1.e-10 ||
+        std::abs(report.effective_counts(k) - mass) > 1.e-10)
       return 1;
   }
-  return std::abs(f - dense_f) < 1.e-10 ? 0 : 1;
+  return std::abs(difference) < 1.e-10 ? 0 : 1;
 }
 
 /// Run a review case with new caller state.
 int probe(std::string_view test) {
-  vctk::VbemOptions opts;
+  vctk::FitOptions opts;
   opts.n_threads = 1;
-  MatrixXd q;
-  std::vector<distributions::GaussWish> clusters;
-  distributions::StickBreak w;
+  opts.posterior_policy = vctk::PosteriorPolicy::terminal;
 
   if (test == "axes") {
     // Five repetitions of each of eight cube corners per group.
@@ -109,28 +104,33 @@ int probe(std::string_view test) {
         x(i, j) = ((i >> j) & 1) ? .125 : -.125;
       x(i, 0) += i < 40 ? -8.0 : 8.0;
     }
-    opts.max_clusters = 2;
-    opts.max_vbem_iters = 100;
-    const double fx = vctk::learnVDP(x, q, w, clusters, 1., opts);
-    const auto kx = clusters.size();
-    const MatrixXd gram = q * q.transpose();
+    opts.max_components = 2;
+    opts.max_iterations = 100;
+    const auto first = vctk::fit_vdp(x, opts);
     x.col(0).swap(x.col(1));
-    const double fy = vctk::learnVDP(x, q, w, clusters, 1., opts);
-    std::cout << "x K=" << kx << " F=" << fx << "  y K=" << clusters.size()
-              << " F=" << fy << '\n';
-    return kx == 2 && clusters.size() == kx &&
-                   gram.isApprox(q * q.transpose()) && std::abs(fy - fx) < 1.e-8
+    const auto second = vctk::fit_vdp(x, opts);
+    if (!first || !second)
+      return 1;
+    const double fx = first->diagnostics.objective;
+    const double fy = second->diagnostics.objective;
+    const auto &p = first->responsibilities;
+    const auto &q = second->responsibilities;
+    std::cout << "x K=" << first->model.size() << " F=" << fx
+              << "  y K=" << second->model.size() << " F=" << fy << '\n';
+    return first->model.size() == 2 && second->model.size() == 2 &&
+                   (p * p.transpose()).isApprox(q * q.transpose()) &&
+                   std::abs(fy - fx) < 1.e-8
                ? 0
                : 1;
   }
   if (test == "zero") {
-    distributions::Dirichlet dw;
-    std::vector<distributions::ExpGamma> exp;
     for (int cap : {1, 100, -1}) {
-      opts.max_vbem_iters = cap;
+      opts.max_iterations = cap;
       std::cout << "cap=" << cap << std::flush;
-      const double f =
-          vctk::learnBEMM(MatrixXd::Zero(1, 1), q, dw, exp, 1., opts);
+      const auto fit = vctk::fit_bemm(MatrixXd::Zero(1, 1), opts);
+      if (!fit)
+        return 1;
+      const double f = fit->diagnostics.objective;
       std::cout << " F=" << f << std::endl;
       if (!std::isfinite(f) || std::abs(f) > 1e-12)
         return 1;
@@ -139,26 +139,24 @@ int probe(std::string_view test) {
   }
   if (test == "worker") {
     opts.n_threads = 2;
-    opts.max_vbem_iters = 10;
+    opts.max_iterations = 10;
     MatrixXd x(2, 1);
     x << 1.e200, -1.e200;
-    try {
-      (void)vctk::learnVDP(x, q, w, clusters, 1., opts);
-    } catch (const vctk::RuntimeError &e) {
-      std::cout << "caught " << e.what() << '\n';
-      return e.code() == vctk::ErrorCode::NumericalFailure && q.size() == 0 ? 0
-                                                                            : 1;
-    }
-    return 1;
+    const auto fit = vctk::fit_vdp(x, opts);
+    if (fit)
+      return 1;
+    std::cout << "caught " << fit.error().message << '\n';
+    return fit.error().code == vctk::ErrorCode::NumericalFailure ? 0 : 1;
   }
   if (test == "diagonal") {
-    distributions::NormGamma g(1., 1);
     MatrixXd x(2, 1);
     x << -1., 1.;
-    g.addobs(VectorXd::Ones(2), x);
-    g.update();
-    std::cout << "getcov=" << g.getcov() << "  inverse expected precision=1\n";
-    return std::abs(g.getcov()(0) - 1.) < 1.e-12 ? 0 : 1;
+    const auto fit = vctk::fit_dgmm(x, opts);
+    if (!fit || !fit->model.is_diagonal() || fit->model.size() != 1)
+      return 1;
+    const double variance = fit->model.diagonal_variances()(0, 0);
+    std::cout << "variance=" << variance << "  inverse expected precision=1\n";
+    return std::abs(variance - 1.) < 1.e-12 ? 0 : 1;
   }
   if (test == "mass") {
     using namespace vctk::merge;
@@ -170,12 +168,14 @@ int probe(std::string_view test) {
     MatrixXd x(20, 1);
     for (int i = 0; i < 20; ++i)
       x(i, 0) = 1.05 + (i % 2 ? 1. : -1.);
-    opts.max_clusters = 1;
-    (void)vctk::learnVDP(x, q, w, clusters, 1., opts);
-    const auto result = mergeMixtureModel(x, q, prior, clusters, w, .05, 1);
+    opts.max_components = 1;
+    const auto fit = vctk::fit_vdp(x, opts);
+    if (!fit)
+      return 1;
+    const auto result = mergeMixtureModel(x, prior, *fit, .05, 1);
     if (result.size() != 1 || result.front().component_obs != 80)
       return 1;
-    const double expected = 20. * clusters.front().getmean()(0) / 80.;
+    const double expected = 20. * fit->model.means()(0, 0) / 80.;
     std::cout << "merged mean=" << result.front().mean(0)
               << "  count-weighted mean=" << expected << '\n';
     return std::abs(result.front().mean(0) - expected) < 1.e-10 ? 0 : 1;

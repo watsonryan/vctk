@@ -2,7 +2,7 @@
 # @brief Build the C++23 numerical library, its optional tools and the installed package.
 # @author Watson
 cmake_minimum_required(VERSION 3.25)
-project(vctk VERSION 0.2.0 DESCRIPTION "Variational Bayesian clustering" LANGUAGES CXX)
+project(vctk VERSION 0.3.0 DESCRIPTION "Variational Bayesian clustering" LANGUAGES CXX)
 
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
@@ -178,6 +178,6 @@ install(EXPORT vctkTargets NAMESPACE vctk:: DESTINATION "${vctk_config_dir}")
 configure_package_config_file(cmake/vctkConfig.cmake.in
   "${PROJECT_BINARY_DIR}/vctkConfig.cmake" INSTALL_DESTINATION "${vctk_config_dir}")
 write_basic_package_version_file("${PROJECT_BINARY_DIR}/vctkConfigVersion.cmake"
-  VERSION ${PROJECT_VERSION} COMPATIBILITY SameMajorVersion)
+  VERSION ${PROJECT_VERSION} COMPATIBILITY SameMinorVersion)
 install(FILES "${PROJECT_BINARY_DIR}/vctkConfig.cmake" "${PROJECT_BINARY_DIR}/vctkConfigVersion.cmake"
         DESTINATION "${vctk_config_dir}")

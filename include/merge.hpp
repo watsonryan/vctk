@@ -5,7 +5,7 @@
  */
 #pragma once
 
-#include "distributions.hpp"
+#include <vctk/inference/fit.hpp>
 
 #include <Eigen/Core>
 
@@ -16,14 +16,14 @@
 namespace vctk::merge {
 
 /// @brief A Gaussian component retained across batches.
-/// Legacy aggregate initializers may omit effective_count. In that case
-/// component_obs supplies the historical mass for all merge calculations.
+/// Components from hard assignments may omit effective_count. In that case
+/// component_obs supplies the mass for all merge calculations.
 struct MixtureComponent {
   int total_obs{0}; ///< Observations processed, including discarded components.
-  int component_obs{0};    ///< Rounded component count for legacy clients.
-  double weight{0.0};      ///< Probability among retained components.
-  Eigen::RowVectorXd mean; ///< Component mean.
-  Eigen::MatrixXd cov;     ///< Component covariance.
+  int component_obs{0};        ///< Rounded component count.
+  double weight{0.0};          ///< Probability among retained components.
+  Eigen::RowVectorXd mean;     ///< Component mean.
+  Eigen::MatrixXd cov;         ///< Component covariance.
   double effective_count{0.0}; ///< Fractional mass, zero uses component_obs.
 };
 
@@ -66,23 +66,20 @@ pruneMixtureModel(std::vector<MixtureComponent> gmm, std::size_t trunc_level);
 /// @brief Greedily match a batch to a prior model and pool the matched moments.
 /// The order of components can affect matching. The controls are heuristic.
 /// @param data Finite N×D batch.
-/// @param qZ Finite N×K assignment matrix.
 /// @param prior_model Retained components of earlier batches.
-/// @param curr_model K fitted components. Counts below two are excluded.
-/// @param curr_weight Historical argument retained for compatibility. Component
-/// masses are taken from the fitted sufficient statistics.
+/// @param fit Gaussian fit for data. Each component contributes its parameter
+/// mass from the fitting step that produced its mean and covariance. Counts
+/// below two are excluded. Retained covariances are exported as dense matrices.
 /// @param alpha Similarity control strictly between zero and one.
 /// @param trunc_level Maximum number of retained components.
 [[nodiscard]] std::vector<MixtureComponent>
 mergeMixtureModel(Eigen::Ref<const Eigen::MatrixXd> data,
-                  Eigen::Ref<const Eigen::MatrixXd> qZ,
                   const std::vector<MixtureComponent> &prior_model,
-                  const std::vector<distributions::GaussWish> &curr_model,
-                  const distributions::StickBreak &curr_weight, double alpha,
+                  const GaussianFit &fit, double alpha,
                   std::size_t trunc_level);
 
 /// @brief Select by log floored weight minus half the squared Mahalanobis
-/// distance. This legacy heuristic omits covariance determinants. Use
+/// distance. This heuristic omits covariance determinants. Use
 /// vctk::GaussianMixture::predict for Gaussian maximum posterior selection.
 [[nodiscard]] ObservationModel
 getMixtureComponent(const std::vector<MixtureComponent> &gmm,

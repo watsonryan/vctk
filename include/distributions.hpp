@@ -6,11 +6,14 @@
 #pragma once
 
 #include <Eigen/Core>
-#include <concepts>
 #include <cstddef>
 #include <span>
 #include <utility>
 #include <vector>
+
+namespace vctk::detail {
+struct Batch;
+}
 
 /// @brief Conjugate posteriors for component parameters and mixture weights.
 namespace distributions {
@@ -227,31 +230,6 @@ public:
   Eloglike(Eigen::Ref<const Eigen::MatrixXd> X,
            const std::vector<Eigen::MatrixXd> &covariance) const;
 
-  /// @brief Accumulate a previously validated batch without repeating spectral
-  /// checks.
-  /// @pre X and covariances are already validated. A typed empty span denotes
-  /// point data. Bare braces instead select the checked vector overload.
-  template <class T, std::size_t Extent>
-    requires std::convertible_to<std::span<T, Extent>,
-                                 std::span<const Eigen::MatrixXd>>
-  void addobs(Eigen::Ref<const Eigen::VectorXd> qZk,
-              Eigen::Ref<const Eigen::MatrixXd> X,
-              std::span<T, Extent> covariances) {
-    addobs_validated(qZk, X, covariances);
-  }
-  /// @brief Score a previously validated batch without repeating spectral
-  /// checks.
-  /// @pre X and covariances are already validated. A typed empty span denotes
-  /// point data.
-  template <class T, std::size_t Extent>
-    requires std::convertible_to<std::span<T, Extent>,
-                                 std::span<const Eigen::MatrixXd>>
-  [[nodiscard]] Eigen::VectorXd
-  Eloglike(Eigen::Ref<const Eigen::MatrixXd> X,
-           std::span<T, Extent> covariances) const {
-    return eloglike_validated(X, covariances);
-  }
-
   /// @brief Inverse of the posterior mean precision, W^{-1}/nu.
   [[nodiscard]] Eigen::MatrixXd inverse_expected_precision() const {
     return iW_ / nu_;
@@ -269,6 +247,7 @@ public:
   [[nodiscard]] Eigen::MatrixXd predictive_covariance() const;
 
 private:
+  friend struct vctk::detail::Batch;
   void addobs_validated(Eigen::Ref<const Eigen::VectorXd> qZk,
                         Eigen::Ref<const Eigen::MatrixXd> X,
                         std::span<const Eigen::MatrixXd> covariances);

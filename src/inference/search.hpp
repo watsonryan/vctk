@@ -14,7 +14,7 @@ namespace vctk::detail {
 template <class W, Component C>
 bool prune(const Batch &data, MatrixXd &q, W &weights, std::vector<C> &c,
            const Solver &solver) {
-  const VbemOptions &o = solver.options;
+  const FitOptions &o = solver.options;
   ArrayXd counts(q.cols());
   if (o.posterior_policy == PosteriorPolicy::consistent)
     counts = data.counts(q);
@@ -22,7 +22,7 @@ bool prune(const Batch &data, MatrixXd &q, W &weights, std::vector<C> &c,
     for (Index k = 0; k < q.cols(); ++k)
       counts(k) = c[k].getN();
   Eigen::ArrayXi dropped, kept;
-  comutils::arrfind(counts < o.prune_zero_cutoff, dropped, kept);
+  comutils::arrfind(counts < o.pruning_cutoff, dropped, kept);
   if (dropped.size() == 0)
     return false;
   if (kept.size() == 0)
@@ -49,7 +49,7 @@ bool split(const Batch &data, MatrixXd &q, const W &weights,
            std::vector<int> &tally, double f, const VectorXd *log_norm) {
   const auto &o = solver.options;
   const Index K = q.cols();
-  if (o.max_clusters >= 0 && K >= o.max_clusters)
+  if (o.max_components >= 0 && K >= o.max_components)
     return false;
   tally.resize(K, 0);
   std::vector<comutils::GreedOrder> order;

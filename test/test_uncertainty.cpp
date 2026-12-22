@@ -6,9 +6,11 @@
 #include "../src/inference/probabilities.hpp"
 #include <cassert>
 #include <cmath>
+#include <distributions.hpp>
 #include <limits>
-#include <vctk.hpp>
-#include <vctk/inference/fit.hpp>
+#include <stdexcept>
+#include <vctk/vctk.hpp>
+#include <vector>
 
 using Eigen::MatrixXd;
 using namespace vctk;
@@ -55,28 +57,30 @@ void check_small_scale() {
 
 /// @brief A consistent fit must terminate if pruning undoes a proposed split.
 void check_pruned_split(int limit) {
-  MatrixXd x(40, 1), q;
+  MatrixXd x(40, 1);
   for (int i = 0; i < x.rows(); ++i)
     x(i, 0) = (i < 28 ? -1. : 1.) + .15 * (i % 7 - 3);
   const std::vector<MatrixXd> cov(x.rows(), MatrixXd::Constant(1, 1, .003));
-  VbemOptions opts;
-  opts.deterministic = true;
-  opts.max_clusters = 2;
-  opts.max_vbem_iters = limit;
-  opts.prune_zero_cutoff = 16.;
-  opts.posterior_policy = PosteriorPolicy::consistent;
+  FitOptions opts;
+  opts.execution = Execution::serial;
+  opts.max_components = 2;
+  opts.max_iterations = limit;
+  opts.pruning_cutoff = 16.;
   bool pruned = false;
-  opts.progress_callback = [&](const LearnProgress &p) {
+  opts.progress_callback = [&](const FitProgress &p) {
     assert(p.outer_iteration < 3);
     pruned |= p.pruned;
   };
-  distributions::StickBreak weights;
-  std::vector<distributions::GaussWish> components;
-  const double f = learnVDPUncertain(x, cov, q, weights, components, 1., opts);
-  assert(std::isfinite(f) && pruned);
+  const auto fit = fit_vdp(x, opts, {.covariances = cov});
+  assert(fit && std::isfinite(fit->diagnostics.objective) && pruned);
+  const auto &q = fit->responsibilities;
   assert(q.rows() == x.rows() && q.cols() == 1 && q.isOnes());
-  assert(components.size() == 1 && components.front().getN() == x.rows());
-  assert(weights.getNk().size() == 1 && weights.getNk()(0) == x.rows());
+  assert(fit->model.size() == 1);
+  const auto &info = fit->diagnostics;
+  assert(info.parameter_counts.size() == 1 &&
+         info.parameter_counts(0) == x.rows());
+  assert(info.effective_counts.size() == 1 &&
+         info.effective_counts(0) == x.rows());
 }
 
 /// @brief Report completed passes and preserve outputs on observer failure.
@@ -88,13 +92,12 @@ void check_posterior_failure() {
         (i / 30 == 1 ? 5. : -1.) + .15 * (i % 5);
     cov.emplace_back((i % 3 + 1) * .03 * MatrixXd::Identity(2, 2));
   }
-  VbemOptions opts;
-  opts.deterministic = true;
-  opts.max_clusters = 3;
-  opts.max_vbem_iters = 100;
-  opts.posterior_policy = PosteriorPolicy::consistent;
+  FitOptions opts;
+  opts.execution = Execution::serial;
+  opts.max_components = 3;
+  opts.max_iterations = 100;
   int passes = 0;
-  opts.progress_callback = [&](const LearnProgress &p) {
+  opts.progress_callback = [&](const FitProgress &p) {
     assert(p.outer_iteration == passes);
     ++passes;
   };
@@ -104,34 +107,49 @@ void check_posterior_failure() {
   };
   ErrorContext observed;
   opts.error_callback = [&](const ErrorContext &ctx) { observed = ctx; };
-  MatrixXd q = MatrixXd::Constant(1, 1, 42.);
-  distributions::StickBreak weights;
-  std::vector<distributions::GaussWish> components;
-  try {
-    (void)learnVDPUncertain(x, cov, q, weights, components, 1., opts);
-    assert(false);
-  } catch (const RuntimeError &error) {
-    const auto &ctx = error.context();
-    assert(error.code() == ErrorCode::CallbackFailure);
-    assert(ctx.algorithm == "learnVDPUncertain");
-    assert(ctx.phase == "posterior_callback");
-    assert(passes == 3);
-    assert(ctx.outer_iteration == passes);
-    assert(observed.outer_iteration == passes);
-    assert(observed.message == "observer cancelled");
-    assert(q.size() == 1 && q(0, 0) == 42.);
-    assert(components.empty());
-  }
+  const auto before = x;
+  const auto fit = fit_vdp(x, opts, {.covariances = cov});
+  assert(!fit && fit.error().code == ErrorCode::CallbackFailure);
+  assert(fit.error().context);
+  const auto &ctx = *fit.error().context;
+  assert(ctx.algorithm == "fit_vdp");
+  assert(ctx.phase == "posterior_callback");
+  assert(passes == 3);
+  assert(ctx.outer_iteration == passes);
+  assert(observed.outer_iteration == passes);
+  assert(observed.message == "observer cancelled");
+  assert(x == before);
+}
+
+/// @brief Reject snapshots when a complete dense Gaussian posterior is
+/// unavailable.
+void check_observer_policy() {
+  const MatrixXd x = MatrixXd::Ones(8, 1);
+  FitOptions opts;
+  int calls = 0;
+  opts.posterior_callback = [&](const PosteriorSnapshot &) { ++calls; };
+  const auto reject = [](const auto &fit) {
+    assert(!fit && fit.error().code == ErrorCode::InvalidArgument);
+  };
+  reject(fit_dgmm(x, opts));
+  reject(fit_bemm(x, opts));
+  opts.sparse = true;
+  reject(fit_vdp(x, opts));
+  opts.sparse = false;
+  opts.posterior_policy = PosteriorPolicy::terminal;
+  reject(fit_vdp(x, opts));
+  assert(calls == 0);
 }
 } // namespace
 
-/// @brief Verify the legacy uncertainty contract and the modern fit budget.
+/// @brief Verify the uncertainty contract and default fit policy.
 int main() {
   check_assignments();
   check_small_scale();
   check_pruned_split(1);
   check_pruned_split(100);
   check_posterior_failure();
-  assert(VbemOptions{}.max_vbem_iters == -1);
+  check_observer_policy();
+  assert(FitOptions{}.posterior_policy == PosteriorPolicy::consistent);
   assert(FitOptions{}.max_iterations == 300);
 }

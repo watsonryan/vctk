@@ -7,18 +7,22 @@
 #include "inference/search.hpp"
 #include "inference/solver.hpp"
 #include <iostream>
+#include <vctk/statistics/validation.hpp>
 
 namespace vctk::detail {
 namespace {
-void validate_opts(const VbemOptions &opts) {
+void validate_opts(const FitOptions &opts) {
+  if (opts.execution != Execution::automatic &&
+      opts.execution != Execution::serial)
+    throw std::invalid_argument("Invalid execution mode");
   if (opts.posterior_policy != PosteriorPolicy::terminal &&
       opts.posterior_policy != PosteriorPolicy::consistent)
     throw std::invalid_argument("Invalid posterior policy");
   if (opts.posterior_callback &&
       (opts.sparse || opts.posterior_policy != PosteriorPolicy::consistent))
     throw std::invalid_argument("Snapshots require a dense consistent fit");
-  if (!std::isfinite(opts.converge) || opts.converge <= 0.0)
-    throw std::invalid_argument("converge must be finite and > 0");
+  if (!std::isfinite(opts.tolerance) || opts.tolerance <= 0.0)
+    throw std::invalid_argument("tolerance must be finite and > 0");
   if (!std::isfinite(opts.fenergy_delta) || opts.fenergy_delta < 0.0)
     throw std::invalid_argument("fenergy_delta must be finite and >= 0");
   if (!std::isfinite(opts.zero_cutoff) || opts.zero_cutoff <= 0.0)
@@ -33,30 +37,30 @@ void validate_opts(const VbemOptions &opts) {
     throw std::invalid_argument("min_split_cluster_obs must be >= 2");
   if (opts.min_split_partition_obs < 1)
     throw std::invalid_argument("min_split_partition_obs must be >= 1");
-  if (!std::isfinite(opts.prune_zero_cutoff) || opts.prune_zero_cutoff <= 0.0)
-    throw std::invalid_argument("prune_zero_cutoff must be finite and > 0");
+  if (!std::isfinite(opts.pruning_cutoff) || opts.pruning_cutoff <= 0.0)
+    throw std::invalid_argument("pruning_cutoff must be finite and > 0");
   if (!std::isfinite(opts.min_split_improvement) ||
       opts.min_split_improvement < 0.0)
     throw std::invalid_argument(
         "min_split_improvement must be finite and >= 0");
 
   const auto limit = [](int cap) { return cap == -1 || cap >= 1; };
-  if (!limit(opts.max_clusters) || !limit(opts.max_vbem_iters))
+  if (!limit(opts.max_components) || !limit(opts.max_iterations))
     throw std::invalid_argument("Fit limits must be positive or -1");
   if (!std::isfinite(opts.absolute_tolerance) || opts.absolute_tolerance < 0.)
     throw std::invalid_argument("Invalid absolute tolerance");
 }
 
 template <Component C>
-void validate(const Batch &data, const MatrixXd *initial, double prior,
-              const VbemOptions &opts) {
+void validate(const Batch &data, const MatrixXd *initial,
+              const FitOptions &opts) {
   validate_opts(opts);
   const auto &x = data.x;
   if (x.rows() < 1 || x.cols() < 1 ||
       x.rows() > std::numeric_limits<int>::max() || !x.allFinite())
     throw std::invalid_argument(
         "Expected a finite nonempty observation matrix within index range");
-  if (!std::isfinite(prior) || prior <= 0.)
+  if (!std::isfinite(opts.prior_width) || opts.prior_width <= 0.)
     throw std::invalid_argument("Invalid component prior");
   if constexpr (std::same_as<C, distributions::ExpGamma>)
     if ((x.array() < 0.).any())
@@ -74,7 +78,7 @@ void validate(const Batch &data, const MatrixXd *initial, double prior,
   if (initial &&
       (initial->rows() != x.rows() || initial->cols() < 1 ||
        initial->cols() > x.rows() ||
-       (opts.max_clusters > 0 && initial->cols() > opts.max_clusters) ||
+       (opts.max_components > 0 && initial->cols() > opts.max_components) ||
        !initial->allFinite() || (initial->array() < 0.).any() ||
        (initial->rowwise().sum().array() - 1.).abs().maxCoeff() > 1.e-10))
     throw std::invalid_argument("Warm start needs normalized N by K "
@@ -82,22 +86,36 @@ void validate(const Batch &data, const MatrixXd *initial, double prior,
 }
 } // namespace
 
+std::unexpected<Error> fit_failure(const FitOptions &options, ErrorCode code,
+                                   ErrorContext context) {
+  if (options.error_callback) {
+    try {
+      options.error_callback(context);
+    } catch (...) {
+      // Observer failures must not hide the original failure.
+    }
+  }
+  auto message = "[" + context.algorithm + "][" + context.phase +
+                 "][outer_iter=" + std::to_string(context.outer_iteration) +
+                 "][clusters=" + std::to_string(context.clusters) + "] " +
+                 context.message;
+  return std::unexpected(Error{code, std::move(message), std::move(context)});
+}
+
 template <class W, class C>
-double solve(Eigen::Ref<const MatrixXd> x, MatrixXd &q, W &w, std::vector<C> &c,
-             double prior, const VbemOptions &o, const char *name,
-             FitInputs inputs, FitDiagnostics &report, bool record) {
+Result<FittedState<C>> solve(Eigen::Ref<const MatrixXd> x, const FitOptions &o,
+                             FitInputs inputs, const char *name) {
   const Batch data{x, inputs.weights, inputs.covariances};
-  validate<C>(data, inputs.initial, prior, o);
-  Solver solver{prior, o, report, record};
+  FittedState<C> state;
+  auto &[c, q, report] = state;
+  W w;
+  report.posterior_policy = o.posterior_policy;
+  Solver solver{o, report};
   Workspace work;
   std::vector<int> tally;
-  if (inputs.initial)
-    q = *inputs.initial;
-  else
-    q.setOnes(x.rows(), 1);
   const bool consistent = o.posterior_policy == PosteriorPolicy::consistent;
-  const char *phase = "vbem";
-  ErrorCode code = ErrorCode::NumericalFailure;
+  const char *phase = "validation";
+  ErrorCode code = ErrorCode::InvalidArgument;
   double f = std::numeric_limits<double>::infinity();
   // Remember the incumbent so a rejected split cannot repeat after pruning
   // and refitting the same model. The terminal policy keeps its old search.
@@ -105,12 +123,23 @@ double solve(Eigen::Ref<const MatrixXd> x, MatrixXd &q, W &w, std::vector<C> &c,
   Index incumbent_size = 0;
   std::string message;
   try {
+    validate<C>(data, inputs.initial, o);
+    if (auto valid = validate_covariances(x.rows(), x.cols(), data.covariance);
+        !valid)
+      return fit_failure(o, valid.error().code,
+                         {name, phase, 0, 0, f, valid.error().message});
+    phase = "vbem";
+    code = ErrorCode::NumericalFailure;
+    if (inputs.initial)
+      q = *inputs.initial;
+    else
+      q.setOnes(x.rows(), 1);
     for (;; ++solver.pass) {
       bool pruned = false, changed;
       do {
         phase = "vbem";
         code = ErrorCode::NumericalFailure;
-        f = solver.iterate(data, q, w, c, o.max_vbem_iters, work, true);
+        f = solver.iterate(data, q, w, c, o.max_iterations, work, true);
         phase = "split_prune";
         code = ErrorCode::PruneFailure;
         changed = prune(data, q, w, c, solver);
@@ -148,20 +177,36 @@ double solve(Eigen::Ref<const MatrixXd> x, MatrixXd &q, W &w, std::vector<C> &c,
     ++solver.pass;
     if constexpr (std::same_as<C, distributions::GaussWish>) {
       if (o.posterior_callback) {
-        phase = "posterior_callback";
-        code = ErrorCode::CallbackFailure;
-        PosteriorSnapshot snapshot{
-            q, std::move(work.parameter_q), w.getNk().matrix(), {}, {}, f};
+        phase = "snapshot";
+        code = ErrorCode::NumericalFailure;
+        PosteriorSnapshot snapshot{std::move(q),
+                                   std::move(work.parameter_q),
+                                   w.getNk().matrix(),
+                                   {},
+                                   {},
+                                   f};
+        snapshot.means.reserve(c.size());
+        snapshot.covariances.reserve(c.size());
         for (const auto &component : c) {
           snapshot.means.emplace_back(component.getmean().transpose());
           snapshot.covariances.push_back(component.getcov());
         }
+        phase = "posterior_callback";
+        code = ErrorCode::CallbackFailure;
         o.posterior_callback(snapshot);
+        q = std::move(snapshot.responsibilities);
       }
     }
     phase = "finalize";
     code = ErrorCode::NumericalFailure;
-    return consistent ? finalize(data, q, w, c, o, solver.executor) : f;
+    report.objective =
+        consistent ? finalize(data, q, w, c, o, solver.executor) : f;
+    report.effective_counts = w.getNk().matrix();
+    report.expected_log_weights = w.Elogweight().matrix();
+    report.parameter_counts.resize(q.cols());
+    for (Index k = 0; k < q.cols(); ++k)
+      report.parameter_counts(k) = c[k].getN();
+    return state;
   } catch (const Failure &reason) {
     code = reason.code;
     if (code == ErrorCode::InvalidProbabilities)
@@ -174,92 +219,23 @@ double solve(Eigen::Ref<const MatrixXd> x, MatrixXd &q, W &w, std::vector<C> &c,
   } catch (...) {
     message = "Unknown exception";
   }
-  ErrorContext context{name, phase,  solver.pass, static_cast<int>(c.size()),
-                       f,    message};
-  if (o.error_callback)
-    try {
-      o.error_callback(context);
-    } catch (...) {
-    }
-  context.message = "[" + context.algorithm + "][" + context.phase +
-                    "][outer_iter=" + std::to_string(context.outer_iteration) +
-                    "][clusters=" + std::to_string(context.clusters) + "] " +
-                    context.message;
-  throw RuntimeError(code, std::move(context));
+  return fit_failure(o, code,
+                     {name, phase, solver.pass, static_cast<int>(c.size()), f,
+                      std::move(message)});
 }
 
-// Provide the same four specializations to both public adapters, including
-// builds in which the compiler inlines every call from this file.
-template double solve<distributions::StickBreak, distributions::GaussWish>(
-    Eigen::Ref<const MatrixXd>, MatrixXd &, distributions::StickBreak &,
-    std::vector<distributions::GaussWish> &, double, const VbemOptions &,
-    const char *, FitInputs, FitDiagnostics &, bool);
-template double solve<distributions::Dirichlet, distributions::GaussWish>(
-    Eigen::Ref<const MatrixXd>, MatrixXd &, distributions::Dirichlet &,
-    std::vector<distributions::GaussWish> &, double, const VbemOptions &,
-    const char *, FitInputs, FitDiagnostics &, bool);
-template double solve<distributions::Dirichlet, distributions::NormGamma>(
-    Eigen::Ref<const MatrixXd>, MatrixXd &, distributions::Dirichlet &,
-    std::vector<distributions::NormGamma> &, double, const VbemOptions &,
-    const char *, FitInputs, FitDiagnostics &, bool);
-template double solve<distributions::Dirichlet, distributions::ExpGamma>(
-    Eigen::Ref<const MatrixXd>, MatrixXd &, distributions::Dirichlet &,
-    std::vector<distributions::ExpGamma> &, double, const VbemOptions &,
-    const char *, FitInputs, FitDiagnostics &, bool);
+// Compile each supported pair once, keeping Eigen kernels out of public
+// headers.
+template Result<FittedState<distributions::GaussWish>>
+solve<distributions::StickBreak, distributions::GaussWish>(
+    Eigen::Ref<const MatrixXd>, const FitOptions &, FitInputs, const char *);
+template Result<FittedState<distributions::GaussWish>>
+solve<distributions::Dirichlet, distributions::GaussWish>(
+    Eigen::Ref<const MatrixXd>, const FitOptions &, FitInputs, const char *);
+template Result<FittedState<distributions::NormGamma>>
+solve<distributions::Dirichlet, distributions::NormGamma>(
+    Eigen::Ref<const MatrixXd>, const FitOptions &, FitInputs, const char *);
+template Result<FittedState<distributions::ExpGamma>>
+solve<distributions::Dirichlet, distributions::ExpGamma>(
+    Eigen::Ref<const MatrixXd>, const FitOptions &, FitInputs, const char *);
 } // namespace vctk::detail
-
-namespace vctk {
-namespace {
-/// @brief Commit all caller-owned outputs only after successful finalization.
-template <class W, class C>
-double publish(Eigen::Ref<const Eigen::MatrixXd> x, Eigen::MatrixXd &q, W &w,
-               std::vector<C> &c, double prior, const VbemOptions &options,
-               const char *name, FitInputs inputs = {}) {
-  Eigen::MatrixXd assignments;
-  W weights;
-  std::vector<C> clusters;
-  FitDiagnostics report;
-  const double f = detail::solve(x, assignments, weights, clusters, prior,
-                                 options, name, inputs, report, false);
-  q = std::move(assignments);
-  w = std::move(weights);
-  c = std::move(clusters);
-  return f;
-}
-} // namespace
-
-double learnVDP(Eigen::Ref<const Eigen::MatrixXd> x, Eigen::MatrixXd &q,
-                distributions::StickBreak &w,
-                std::vector<distributions::GaussWish> &c, double prior,
-                const VbemOptions &options) {
-  return publish(x, q, w, c, prior, options, "learnVDP");
-}
-double learnBGMM(Eigen::Ref<const Eigen::MatrixXd> x, Eigen::MatrixXd &q,
-                 distributions::Dirichlet &w,
-                 std::vector<distributions::GaussWish> &c, double prior,
-                 const VbemOptions &options) {
-  return publish(x, q, w, c, prior, options, "learnBGMM");
-}
-double learnDGMM(Eigen::Ref<const Eigen::MatrixXd> x, Eigen::MatrixXd &q,
-                 distributions::Dirichlet &w,
-                 std::vector<distributions::NormGamma> &c, double prior,
-                 const VbemOptions &options) {
-  return publish(x, q, w, c, prior, options, "learnDGMM");
-}
-double learnBEMM(Eigen::Ref<const Eigen::MatrixXd> x, Eigen::MatrixXd &q,
-                 distributions::Dirichlet &w,
-                 std::vector<distributions::ExpGamma> &c, double prior,
-                 const VbemOptions &options) {
-  return publish(x, q, w, c, prior, options, "learnBEMM");
-}
-
-double learnVDPUncertain(Eigen::Ref<const Eigen::MatrixXd> x,
-                         const std::vector<Eigen::MatrixXd> &cov,
-                         Eigen::MatrixXd &q, distributions::StickBreak &w,
-                         std::vector<distributions::GaussWish> &c, double prior,
-                         const VbemOptions &options) {
-  distributions::detail::validate_sample_covariance(x, cov);
-  return publish(x, q, w, c, prior, options, "learnVDPUncertain",
-                 {.covariances = cov});
-}
-} // namespace vctk
