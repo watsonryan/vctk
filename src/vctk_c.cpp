@@ -1,6 +1,7 @@
 #include "vctk_c.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <exception>
 #include <functional>
@@ -86,6 +87,9 @@ int vctk_learn_vdp_labels(const double *x_row_major, const int n, const int d,
                                    Eigen::RowMajor>>
         X(x_row_major, n, d);
 
+    if (!std::isfinite(opts->prune_zero_cutoff) ||
+        !std::isfinite(opts->min_split_improvement))
+      throw std::invalid_argument("Split and pruning controls must be finite");
     vctk::VbemOptions cpp_opts;
     cpp_opts.max_vbem_iters = opts->max_vbem_iters;
     cpp_opts.split_refine_iters = opts->split_refine_iters;

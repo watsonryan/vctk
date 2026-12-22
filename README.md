@@ -24,10 +24,19 @@ const double F = vctk::learnVDP(residuals, qZ, weights, clusters);
 - `n_threads`: explicit OpenMP thread count (0 = runtime default)
 - `min_split_cluster_obs`, `min_split_partition_obs`: split sensitivity controls
 - `min_split_improvement`: minimum relative free-energy gain to accept a split
-- `prune_zero_cutoff`: pruning sensitivity control
+- `prune_zero_cutoff` removes components whose last parameter update used a smaller effective count
 - `progress_callback`: structured per-outer-iteration progress events
 - `error_callback`: structured error context telemetry on runtime failures
 - `random_seed`: reserved for stochastic extensions
+
+Pruning retains the fitted parameters of the surviving components. Each
+observation's assignment probabilities are conditioned on those survivors,
+and mixture weights are updated from the normalized assignments. The last
+parameter counts can differ from the final assignment counts. The returned
+free energy describes the optimization before terminal pruning. Pruning
+that removes all components or leaves a row with no probability mass reports
+`PruneFailure`. A sparse update with no active component reports
+`NumericalFailure`.
 
 Public exception contract (`learnVDP`, `learnBGMM`, `learnDGMM`, `learnBEMM`):
 - `std::invalid_argument`: invalid shapes, ranges, or non-finite inputs

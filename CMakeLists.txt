@@ -190,6 +190,15 @@ if(VCTK_BUILD_TESTS)
     target_link_libraries(vctk_c_api_test PRIVATE vctk::vctk Eigen3::Eigen)
     vctk_apply_warnings(vctk_c_api_test)
     add_test(NAME c_api_sanity COMMAND vctk_c_api_test)
+
+    # The test programs use assert as their test oracle, including in Release.
+    foreach(suite IN ITEMS comutils probutils distributions algorithms merge c_api)
+        if(MSVC)
+            target_compile_options(vctk_${suite}_test PRIVATE /UNDEBUG)
+        else()
+            target_compile_options(vctk_${suite}_test PRIVATE -UNDEBUG)
+        endif()
+    endforeach()
 endif()
 
 if(VCTK_BUILD_EXAMPLES)

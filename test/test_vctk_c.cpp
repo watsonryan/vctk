@@ -1,6 +1,7 @@
 #include <cassert>
 #include <cstring>
 #include <iostream>
+#include <limits>
 #include <vector>
 
 #include "vctk_c.h"
@@ -37,6 +38,17 @@ void test_c_api_success() {
   assert(rc == VCTK_STATUS_OK);
   assert(n_clusters > 0);
   assert(std::strlen(err) == 0);
+
+  // Optional finite sentinels use defaults, but NaN must not silently do so.
+  for (auto field : {&opts.prune_zero_cutoff, &opts.min_split_improvement}) {
+    const double original = *field;
+    *field = std::numeric_limits<double>::quiet_NaN();
+    const int invalid = vctk_learn_vdp_labels(
+        X.data(), n, d, &opts, labels.data(), static_cast<int>(labels.size()),
+        &n_clusters, &f, err, sizeof(err));
+    assert(invalid == VCTK_STATUS_INVALID_ARGUMENT);
+    *field = original;
+  }
 }
 
 void test_c_api_error_translation() {

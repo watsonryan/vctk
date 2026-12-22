@@ -34,12 +34,12 @@ struct InternalFailure {
 };
 
 void validate_opts(const VbemOptions &opts) {
-  if (opts.converge <= 0.0)
-    throw std::invalid_argument("converge must be > 0");
-  if (opts.fenergy_delta < 0.0)
-    throw std::invalid_argument("fenergy_delta must be >= 0");
-  if (opts.zero_cutoff <= 0.0)
-    throw std::invalid_argument("zero_cutoff must be > 0");
+  if (!std::isfinite(opts.converge) || opts.converge <= 0.0)
+    throw std::invalid_argument("converge must be finite and > 0");
+  if (!std::isfinite(opts.fenergy_delta) || opts.fenergy_delta < 0.0)
+    throw std::invalid_argument("fenergy_delta must be finite and >= 0");
+  if (!std::isfinite(opts.zero_cutoff) || opts.zero_cutoff <= 0.0)
+    throw std::invalid_argument("zero_cutoff must be finite and > 0");
   if (opts.split_refine_iters < 1)
     throw std::invalid_argument("split_refine_iters must be >= 1");
   if (opts.n_threads < 0)
@@ -48,10 +48,10 @@ void validate_opts(const VbemOptions &opts) {
     throw std::invalid_argument("min_split_cluster_obs must be >= 2");
   if (opts.min_split_partition_obs < 1)
     throw std::invalid_argument("min_split_partition_obs must be >= 1");
-  if (opts.prune_zero_cutoff <= 0.0)
-    throw std::invalid_argument("prune_zero_cutoff must be > 0");
-  if (opts.min_split_improvement < 0.0)
-    throw std::invalid_argument("min_split_improvement must be >= 0");
+  if (!std::isfinite(opts.prune_zero_cutoff) || opts.prune_zero_cutoff <= 0.0)
+    throw std::invalid_argument("prune_zero_cutoff must be finite and > 0");
+  if (!std::isfinite(opts.min_split_improvement) || opts.min_split_improvement < 0.0)
+    throw std::invalid_argument("min_split_improvement must be finite and >= 0");
 }
 
 void validate_matrix_finite(Eigen::Ref<const MatrixXd> X, const char *name) {
@@ -118,7 +118,7 @@ void emit_error_context(const VbemOptions &opts, const ErrorContext &ctx) {
 template <class C>
 ArrayXd update_ss(Eigen::Ref<const MatrixXd> X, Eigen::Ref<const MatrixXd> qZ,
                   std::vector<C> &clusters, const VbemOptions &opts,
-                  const int omp_threads) {
+                  [[maybe_unused]] const int omp_threads) {
   const Index K = qZ.cols();
   const ArrayXd Nk = qZ.colwise().sum();
 
@@ -158,7 +158,7 @@ ArrayXd update_ss(Eigen::Ref<const MatrixXd> X, Eigen::Ref<const MatrixXd> qZ,
 template <class W, class C>
 double vbexpectation(Eigen::Ref<const MatrixXd> X, const W &weights,
                      const std::vector<C> &clusters, MatrixXd &qZ,
-                     const VbemOptions &opts, const int omp_threads) {
+                     const VbemOptions &opts, [[maybe_unused]] const int omp_threads) {
   const Index K = static_cast<Index>(clusters.size());
   const Index N = X.rows();
 
@@ -172,6 +172,8 @@ double vbexpectation(Eigen::Ref<const MatrixXd> X, const W &weights,
   }
 
   const Index n_full = k_full.size();
+  if (n_full == 0)
+    throw std::runtime_error("Sparse update excluded every component");
 
   MatrixXd logqZ = MatrixXd::Zero(N, n_full);
   const ArrayXd e_logz = weights.Elogweight();
@@ -496,14 +498,23 @@ prune_clusters_status(MatrixXd &qZ, W &weights, std::vector<C> &clusters,
     if (eidx.size() == 0)
       return std::nullopt;
 
-    for (Index i = eidx.size() - 1; i >= 0; --i)
-      clusters.erase(clusters.begin() + eidx(i));
+    if (fidx.size() == 0)
+      throw std::runtime_error("Pruning would remove every component");
 
     MatrixXd qZnew = MatrixXd::Zero(qZ.rows(), fidx.size());
     for (Index i = 0; i < fidx.size(); ++i)
       qZnew.col(i) = qZ.col(fidx(i));
 
+    // Condition each assignment on the surviving labels. Keep the terminal
+    // M-step parameters: another fit here would change the learned model.
+    const VectorXd mass = qZnew.rowwise().sum();
+    if (!mass.allFinite() || (mass.array() <= 0.0).any())
+      throw std::runtime_error("No surviving probability mass for an observation");
+    qZnew.array().colwise() /= mass.array();
+
     weights.update(qZnew.colwise().sum());
+    for (Index i = eidx.size() - 1; i >= 0; --i)
+      clusters.erase(clusters.begin() + eidx(i));
     qZ = std::move(qZnew);
     out_pruned = true;
     return std::nullopt;
@@ -533,8 +544,8 @@ double learn_single(Eigen::Ref<const MatrixXd> X, MatrixXd &qZ, W &weights,
   if (X.cols() == 0)
     throw std::invalid_argument("X must have at least one feature");
   validate_matrix_finite(X, "X");
-  if (clusterprior <= 0.0)
-    throw std::invalid_argument("clusterprior must be > 0");
+  if (!std::isfinite(clusterprior) || clusterprior <= 0.0)
+    throw std::invalid_argument("clusterprior must be finite and > 0");
   const int omp_threads = resolve_omp_threads(opts);
 
   qZ = MatrixXd::Ones(X.rows(), 1);
