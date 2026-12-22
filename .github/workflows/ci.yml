@@ -49,6 +49,10 @@ jobs:
             sudo apt-get install -y clang-18 libc++-18-dev libc++abi-18-dev libclang-rt-18-dev
             echo "CC=clang-18" >> "$GITHUB_ENV"
             echo "CXXFLAGS=-stdlib=libc++" >> "$GITHUB_ENV"
+            # Ubuntu 24.04's shared libc++abi calls free for exception data
+            # allocated by operator new. Link the selected C++ runtime
+            # statically so ASan intercepts both sides, including in consumers.
+            echo "LDFLAGS=-static-libstdc++" >> "$GITHUB_ENV"
           fi
           if [[ "${{ matrix.preset }}" = linux-release ]]; then
             sudo apt-get install -y python3-dev python3-numpy pybind11-dev
