@@ -135,8 +135,8 @@ void test_eig_helpers() {
 // 6. digamma / lgamma helpers
 // -----------------------------------------------------------------------------
 void test_special_functions() {
-  // AEST Decimal100 reference values for low-count components and the
-  // recurrence boundary. Keep the same tolerance as the replay oracle.
+  // Decimal100 reference values for low-count components and the
+  // recurrence boundary.
   constexpr double cases[][2] = {{0.1, -10.423754940411076},
                                  {1.5, 0.03648997397857652},
                                  {3.6535886171656595, 1.1526605307163877},

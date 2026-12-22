@@ -18,9 +18,8 @@
 | `include/vctk_c.h` and `adapters/python/` | Translate fit results into C status codes and Python objects or exceptions. |
 
 Keep measurement definitions, feature transforms, coordinate frames and
-selection policies in the application. AEST can pass conditional moments
-directly. Linking the numerical library requires no logging, plotting or
-argument-parsing framework.
+selection policies in the application. Linking the numerical library
+requires no logging, plotting or argument-parsing framework.
 
 ## Input conventions
 
@@ -225,6 +224,3 @@ Include `<merge.hpp>` for
 The merge uses the fitted component masses. Its threshold is heuristic
 and component order matters. Use [streaming statistics](online.md) for
 explicit decay, windows and persistent identities.
-
-See the [AEST migration guide](AEST_MIGRATION.md) for the ICE snapshot,
-historical BCE settings, package changes and regression commands.

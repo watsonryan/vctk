@@ -108,8 +108,7 @@ See `cmake --list-presets` for the choices on this host.
 
 Version 0.3 removes the output-parameter C++ learners and the top-level
 `<vctk.hpp>` header. Rebuild against a fresh prefix using `<vctk/vctk.hpp>`.
-See the [migration guide](docs/PRODUCTION.md) and
-[AEST adapter notes](docs/AEST_MIGRATION.md).
+See the [migration guide](docs/PRODUCTION.md) for the new API and defaults.
 
 ```sh
 cmake --install build/macos-release --prefix "$PWD/build/install-0.3"
