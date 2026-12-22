@@ -1,3 +1,8 @@
+/**
+ * @file test_merge.cpp
+ * @brief Batch matching and preservation of mass across truncation.
+ * @author Watson
+ */
 #include <cassert>
 #include <cmath>
 #include <iostream>
@@ -72,11 +77,68 @@ void test_merge_and_lookup() {
   assert(std::abs(pruned[0].weight - 1.0) < 1e-9);
 }
 
+void test_truncation_preserves_mass() {
+  using namespace vctk::merge;
+  // Exercise the original five-field aggregate initialization.
+  const MixtureComponent kept{10, 6, 0.6, Eigen::RowVectorXd::Zero(1),
+                              MatrixXd::Identity(1, 1)};
+  const MixtureComponent dropped{10, 4, 0.4,
+                                 Eigen::RowVectorXd::Constant(1, 10),
+                                 MatrixXd::Identity(1, 1)};
+  const auto prior = pruneMixtureModel({kept, dropped}, 1);
+  assert(prior.front().weight == 1.0);
+
+  // The current posterior mean is 1, with mass 2. The previous mass is
+  // still 6 even though its normalized weight became 1 upon truncation.
+  const MatrixXd x = MatrixXd::Constant(2, 1, 1.5);
+  const MatrixXd q = MatrixXd::Ones(2, 1);
+  distributions::GaussWish cluster(1, 1);
+  cluster.addobs(q.col(0), x);
+  cluster.update();
+  distributions::StickBreak weights;
+  weights.update(q.colwise().sum());
+  const auto result =
+      mergeMixtureModel(x, q, prior, {cluster}, weights, 0.05, 1);
+  assert(result.size() == 1);
+  assert(result[0].total_obs == 12 && result[0].component_obs == 8);
+  assert(result[0].effective_count == 8.0);
+  assert(std::abs(result[0].mean(0) - 0.25) < 1e-12);
+  const double variance = 0.75 + 0.25 * cluster.getcov()(0, 0) + 0.75 * 0.25;
+  assert(std::abs(result[0].cov(0, 0) - variance) < 1e-12);
+}
+
+void test_fractional_counts() {
+  using namespace vctk::merge;
+  const MatrixXd x = MatrixXd::Zero(6, 1);
+  MatrixXd q(6, 2);
+  q.col(0).setConstant(0.4375);
+  q.col(1).setConstant(0.5625);
+  std::vector<distributions::GaussWish> clusters;
+  for (int k = 0; k < 2; ++k) {
+    auto &cluster = clusters.emplace_back(1, 1);
+    cluster.addobs(q.col(k), x);
+    cluster.update();
+  }
+  distributions::StickBreak weights;
+  weights.update(q.colwise().sum());
+  const auto model = mergeMixtureModel(x, q, {}, clusters, weights, 0.05, 2);
+  assert(model.size() == 2);
+  assert(model[0].weight == 0.4375 && model[1].weight == 0.5625);
+  assert(model[0].component_obs == model[1].component_obs);
+  const auto kept = pruneMixtureModel(model, 1);
+  assert(kept.front().effective_count == 3.375);
+  const auto updated = updateObs(kept, {1});
+  assert(updated.front().weight == 1.0 &&
+         updated.front().effective_count == 4.375);
+}
+
 } // namespace
 
 int main() {
   test_merge_from_empty_prior();
   test_merge_and_lookup();
+  test_truncation_preserves_mass();
+  test_fractional_counts();
   std::cout << "All merge tests passed\n";
   return 0;
 }

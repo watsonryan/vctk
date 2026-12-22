@@ -1,3 +1,8 @@
+/**
+ * @file test_vctk.cpp
+ * @brief Verify assignment invariants, split schedules and transactional fitting.
+ * @author Watson
+ */
 #include <cassert>
 #include <cmath>
 #include <iostream>
@@ -16,6 +21,7 @@ namespace {
 using Eigen::MatrixXd;
 using Eigen::VectorXd;
 
+/// @brief Verify finite normalized assignments for every observation.
 void assert_prob_rows(const MatrixXd &qZ) {
   for (Eigen::Index i = 0; i < qZ.rows(); ++i) {
     const double s = qZ.row(i).sum();
@@ -24,6 +30,7 @@ void assert_prob_rows(const MatrixXd &qZ) {
   }
 }
 
+/// @brief Construct a small two-group Gaussian fixture.
 MatrixXd make_gauss_data() {
   MatrixXd X(8, 2);
   X << -2.0, -2.1, -1.9, -2.0, -2.2, -1.8, -1.7, -2.3, // cluster A
@@ -31,6 +38,7 @@ MatrixXd make_gauss_data() {
   return X;
 }
 
+/// @brief Construct positive observations for exponential components.
 MatrixXd make_nonneg_data() {
   MatrixXd X(8, 2);
   X << 0.2, 0.3, 0.4, 0.3, 0.25, 0.35, 0.45, 0.4, 2.0, 2.2, 2.1, 2.3, 2.4,
@@ -49,6 +57,7 @@ void assert_common(const MatrixXd &qZ, const W &weights, std::size_t n_clusters,
   assert(static_cast<std::size_t>(weights.Elogweight().size()) == n_clusters);
 }
 
+/// @brief Check dimensions and probabilities for a stick-breaking prior.
 void test_vdp() {
   const MatrixXd X = make_gauss_data();
 
@@ -65,6 +74,7 @@ void test_vdp() {
   assert_common(qZ, weights, clusters.size(), f);
 }
 
+/// @brief Check the covariance contribution and observer rollback.
 void test_uncertain_observations() {
   const auto X = make_gauss_data();
   std::vector<MatrixXd> covariance(X.rows(), MatrixXd::Identity(2, 2));
@@ -101,6 +111,7 @@ void test_uncertain_observations() {
   throw std::logic_error("accepted an indefinite observation covariance");
 }
 
+/// @brief Exercise the per-fit worker limit.
 void test_vdp_threads_option() {
   const MatrixXd X = make_gauss_data();
 
@@ -118,6 +129,7 @@ void test_vdp_threads_option() {
   assert_common(qZ, weights, clusters.size(), f);
 }
 
+/// @brief Check full Gaussian inference with finite Dirichlet weights.
 void test_bgmm() {
   const MatrixXd X = make_gauss_data();
 
@@ -135,6 +147,7 @@ void test_bgmm() {
   assert_common(qZ, weights, clusters.size(), f);
 }
 
+/// @brief Check the diagonal Gaussian learner on two features.
 void test_dgmm() {
   const MatrixXd X = make_gauss_data();
 
@@ -152,6 +165,7 @@ void test_dgmm() {
   assert_common(qZ, weights, clusters.size(), f);
 }
 
+/// @brief Check exponential inference on positive observations.
 void test_bemm() {
   const MatrixXd X = make_nonneg_data();
 
@@ -169,6 +183,7 @@ void test_bemm() {
   assert_common(qZ, weights, clusters.size(), f);
 }
 
+/// @brief Reject negative inputs before attempting an exponential fit.
 void test_bemm_rejects_negative_data() {
   MatrixXd X(2, 1);
   X << -1.0, 0.1;
@@ -186,6 +201,7 @@ void test_bemm_rejects_negative_data() {
   assert(threw);
 }
 
+/// @brief Reject nonfinite features before fitting.
 void test_vdp_rejects_nonfinite_data() {
   MatrixXd X(4, 2);
   X << 0.0, 1.0, 2.0, 3.0, 4.0, std::numeric_limits<double>::infinity(), 6.0,
@@ -204,6 +220,7 @@ void test_vdp_rejects_nonfinite_data() {
   assert(threw);
 }
 
+/// @brief Check the terminal posterior contract on reduced support.
 void test_partial_pruning_preserves_probabilities() {
   MatrixXd X(40, 1);
   for (int i = 0; i < X.rows(); ++i)
@@ -239,6 +256,7 @@ void test_partial_pruning_preserves_probabilities() {
 
 // The first full-data update falls short of accepting this split. The
 // second succeeds with the same two local refinement passes.
+/// @brief Check the historical full-data split budget.
 void test_split_evaluation_schedule() {
   MatrixXd X(21, 1);
   for (int i = 0; i < 21; ++i)
@@ -262,6 +280,7 @@ void test_split_evaluation_schedule() {
   assert(fit() == 2);
 }
 
+/// @brief Reject malformed limits and thresholds.
 void test_invalid_fit_controls() {
   const auto X = make_gauss_data();
   distributions::StickBreak weights;
@@ -300,6 +319,7 @@ void test_invalid_fit_controls() {
   throw std::logic_error("accepted zero split evaluation iterations");
 }
 
+/// @brief Report a failure when sparse selection leaves no component.
 void test_empty_sparse_update() {
   const auto X = make_gauss_data();
   distributions::StickBreak weights;
@@ -318,6 +338,7 @@ void test_empty_sparse_update() {
   throw std::logic_error("empty sparse update succeeded");
 }
 
+/// @brief Exercise rollback when all components would be pruned.
 void test_empty_support_preserves_outputs() {
   const auto X = make_gauss_data();
   distributions::StickBreak weights;
@@ -333,6 +354,7 @@ void test_empty_support_preserves_outputs() {
     (void)vctk::learnVDP(X, qZ, weights, clusters, vctk::PRIORVAL, opts);
   } catch (const vctk::RuntimeError &e) {
     assert(e.code() == vctk::ErrorCode::PruneFailure);
+    assert(e.context().phase == "split_prune");
     assert(qZ == before && clusters.size() == 1);
     assert((weights.Elogweight() == old_weights).all());
     return;
@@ -340,6 +362,7 @@ void test_empty_support_preserves_outputs() {
   throw std::logic_error("returned empty support");
 }
 
+/// @brief Repeat the same serial fit with independent outputs.
 void test_vdp_deterministic_repeatable() {
   const MatrixXd X = make_gauss_data();
 
@@ -367,6 +390,7 @@ void test_vdp_deterministic_repeatable() {
   assert(c1.size() == c2.size());
 }
 
+/// @brief Observe a completed model selection pass.
 void test_progress_callback_invoked() {
   const MatrixXd X = make_gauss_data();
   distributions::StickBreak weights;
@@ -393,6 +417,7 @@ void test_progress_callback_invoked() {
   assert(std::isfinite(last_f));
 }
 
+/// @brief Resolve two separated groups and repeat the fitted assignments.
 void test_vdp_golden_cluster_count() {
   MatrixXd X(80, 2);
   for (int i = 0; i < 40; ++i) {
@@ -420,11 +445,12 @@ void test_vdp_golden_cluster_count() {
   const double f2 = vctk::learnVDP(X, q2, w2, c2, vctk::PRIORVAL, opts);
   assert(std::isfinite(f1));
   assert(std::isfinite(f2));
-  assert(c1.size() == c2.size());
+  assert(c1.size() == 2 && c2.size() == 2);
   assert(std::abs(f1 - f2) < 1.0e-9);
   assert((q1 - q2).norm() < 1.0e-9);
 }
 
+/// @brief Check independent learn calls with concurrent callers.
 void test_parallel_independent_runs() {
   auto runner = []() {
     const MatrixXd X = make_gauss_data();
@@ -449,6 +475,7 @@ void test_parallel_independent_runs() {
   t3.join();
 }
 
+/// @brief Check unchanged outputs when an observer interrupts fitting.
 void test_strong_exception_guarantee_on_callback_throw() {
   const MatrixXd X = make_gauss_data();
 
@@ -499,6 +526,7 @@ void test_strong_exception_guarantee_on_callback_throw() {
 
 } // namespace
 
+/// @brief Run the transactional learner tests.
 int main() {
   test_split_evaluation_schedule();
   test_invalid_fit_controls();

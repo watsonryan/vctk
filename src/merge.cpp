@@ -1,3 +1,8 @@
+/**
+ * @file merge.cpp
+ * @brief Batch matching, effective counts and Gaussian moment pooling.
+ * @author Watson
+ */
 #include "merge.hpp"
 #include "vctk.hpp"
 
@@ -5,6 +10,7 @@
 #include <cmath>
 #include <limits>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 #include <Eigen/Cholesky>
@@ -25,7 +31,8 @@ void validate_component(const MixtureComponent &c) {
     throw std::invalid_argument("mixture component mean must be non-empty");
   }
   if (c.cov.rows() != c.cov.cols() || c.cov.rows() != c.mean.size()) {
-    throw std::invalid_argument("mixture component covariance has invalid shape");
+    throw std::invalid_argument(
+        "mixture component covariance has invalid shape");
   }
   if (!c.mean.allFinite() || !c.cov.allFinite()) {
     throw std::invalid_argument("mixture component contains NaN/Inf values");
@@ -39,7 +46,12 @@ void validate_alpha(const double alpha) {
 }
 
 MatrixXd make_pd(MatrixXd cov) {
-  cov = 0.5 * (cov + cov.transpose());
+  if (!cov.allFinite())
+    throw vctk::RuntimeError(vctk::ErrorCode::NumericalFailure,
+                             vctk::ErrorContext{"mergeMixtureModel", "make_pd",
+                                                -1, 0, 0.0,
+                                                "nonfinite covariance"});
+  cov = (0.5 * cov + 0.5 * cov.transpose()).eval();
   double jitter = kReg;
   for (int i = 0; i < 6; ++i) {
     Eigen::LLT<MatrixXd> llt(cov);
@@ -57,26 +69,48 @@ MatrixXd make_pd(MatrixXd cov) {
 
 double stable_mahal_sq(const RowVectorXd &delta, const MatrixXd &cov) {
   Eigen::LDLT<MatrixXd> ldlt(cov);
-  if (ldlt.info() != Eigen::Success ||
-      (ldlt.vectorD().array() <= 0.0).any()) {
+  if (ldlt.info() != Eigen::Success || (ldlt.vectorD().array() <= 0.0).any()) {
     const MatrixXd reg = make_pd(cov);
     ldlt.compute(reg);
   }
   return delta * ldlt.solve(delta.transpose());
 }
 
-double equivalence_threshold(const int d, const double alpha) {
+double equivalence_threshold(const Index d, const double alpha) {
   const double a = std::max(alpha, kMinAlpha);
   return std::max(1.0, static_cast<double>(d) * (-2.0 * std::log(a)));
 }
 
+// A retained weight is normalized over survivors. Multiplying it by the
+// original sample count would reintroduce the discarded mass on every merge.
+double mass(const MixtureComponent &c) {
+  if (!std::isfinite(c.effective_count) || c.effective_count < 0 ||
+      c.component_obs < 0)
+    throw std::invalid_argument("Invalid mixture component count");
+  return c.effective_count > 0 ? c.effective_count : c.component_obs;
+}
+
+int checked_total(int prior, int increment) {
+  if (prior < 0 || increment < 0 ||
+      prior > std::numeric_limits<int>::max() - increment)
+    throw std::invalid_argument(
+        "Invalid or overflowing total observation count");
+  return prior + increment;
+}
+
+void set_mass(MixtureComponent &c, double count) {
+  if (!std::isfinite(count) || count < 0 ||
+      count > std::numeric_limits<int>::max())
+    throw std::invalid_argument("Invalid or overflowing component count");
+  c.effective_count = count;
+  c.component_obs = static_cast<int>(std::lround(count));
+}
+
 MixtureComponent from_current_component(const distributions::GaussWish &cluster,
-                                        const double weight,
                                         const int data_cardinality) {
   MixtureComponent c;
-  c.total_obs = std::max(1, data_cardinality);
-  c.component_obs = std::max(1, static_cast<int>(std::lround(cluster.getN())));
-  c.weight = std::max(0.0, weight);
+  c.total_obs = data_cardinality;
+  set_mass(c, cluster.getN());
   c.mean = cluster.getmean();
   c.cov = make_pd(cluster.getcov());
   return c;
@@ -87,61 +121,40 @@ MixtureComponent combine_components(const MixtureComponent &prior,
                                     const int data_cardinality) {
   validate_component(prior);
   validate_component(curr);
-  if (prior.mean.size() != curr.mean.size()) {
+  if (prior.mean.size() != curr.mean.size())
     throw std::invalid_argument("component dimension mismatch during merge");
-  }
 
-  const double prior_mass =
-      std::max(1.0, static_cast<double>(prior.total_obs) * prior.weight);
-  const double curr_mass = std::max(1.0, static_cast<double>(curr.component_obs));
+  const double prior_mass = mass(prior);
+  const double curr_mass = mass(curr);
   const double denom = prior_mass + curr_mass;
+  if (denom == 0.0)
+    throw std::invalid_argument("Cannot pool two components of zero mass");
 
   MixtureComponent out;
-  out.total_obs = std::max(1, prior.total_obs + data_cardinality);
-  out.component_obs =
-      std::max(1, prior.component_obs + curr.component_obs);
-  out.weight = static_cast<double>(out.component_obs) /
-               static_cast<double>(out.total_obs);
-
-  out.mean = ((prior_mass * prior.mean) + (curr_mass * curr.mean)) / denom;
-
-  const MatrixXd prior_second =
-      prior.cov + prior.mean.transpose() * prior.mean;
-  const MatrixXd curr_second = curr.cov + curr.mean.transpose() * curr.mean;
-  MatrixXd cov = ((prior_mass * prior_second) + (curr_mass * curr_second)) /
-                     denom -
-                 out.mean.transpose() * out.mean;
-  out.cov = make_pd(std::move(cov));
-
+  out.total_obs = checked_total(prior.total_obs, data_cardinality);
+  set_mass(out, denom);
+  const double a = prior_mass / denom;
+  const double b = curr_mass / denom;
+  const RowVectorXd delta = curr.mean - prior.mean;
+  out.mean = prior.mean + b * delta;
+  // The centered formula retains small variances under large translations.
+  out.cov = make_pd(a * prior.cov + b * curr.cov +
+                    (a * b) * delta.transpose() * delta);
   return out;
 }
 
 void renormalize_weights(std::vector<MixtureComponent> &gmm) {
-  if (gmm.empty()) {
-    return;
-  }
-
-  double s = 0.0;
-  for (const auto &c : gmm) {
-    s += std::max(1, c.component_obs);
-  }
-  if (s <= 0.0) {
-    const double w = 1.0 / static_cast<double>(gmm.size());
-    for (auto &c : gmm) {
-      c.weight = w;
-    }
-    return;
-  }
-
-  for (auto &c : gmm) {
-    c.weight = static_cast<double>(std::max(1, c.component_obs)) / s;
-  }
+  double total = 0.0;
+  for (const auto &c : gmm)
+    total += mass(c);
+  for (auto &c : gmm)
+    c.weight = total > 0 ? mass(c) / total : 1.0 / gmm.size();
 }
 
 double match_distance(const MixtureComponent &prior,
                       const MixtureComponent &test) {
   const RowVectorXd d = prior.mean - test.mean;
-  const MatrixXd avg_cov = make_pd(0.5 * (prior.cov + test.cov));
+  const MatrixXd avg_cov = make_pd(0.5 * prior.cov + 0.5 * test.cov);
   return stable_mahal_sq(d, avg_cov);
 }
 
@@ -161,8 +174,7 @@ bool checkCovarianceEquivalent(const MixtureComponent &prior,
   const MatrixXd prior_cov = make_pd(prior.cov);
   const MatrixXd test_cov = make_pd(test.cov);
   const MatrixXd diff = prior_cov - test_cov;
-  const double rel =
-      diff.norm() / std::max(prior_cov.norm(), std::sqrt(kReg));
+  const double rel = diff.norm() / std::max(prior_cov.norm(), std::sqrt(kReg));
   const double tol = std::max(0.15, std::sqrt(-std::log(alpha)) * 0.35);
   return rel <= tol;
 }
@@ -177,11 +189,8 @@ bool checkMeanEquivalent(const MixtureComponent &prior,
     throw std::invalid_argument("dimension mismatch in mean check");
   }
 
-  const RowVectorXd delta = prior.mean - test.mean;
-  const MatrixXd avg_cov = make_pd(0.5 * (prior.cov + test.cov));
-  const double t = stable_mahal_sq(delta, avg_cov);
-  const double threshold = equivalence_threshold(prior.mean.size(), alpha);
-  return t <= threshold;
+  return match_distance(prior, test) <=
+         equivalence_threshold(prior.mean.size(), alpha);
 }
 
 bool checkComponentEquivalent(const MixtureComponent &prior,
@@ -208,25 +217,20 @@ std::vector<MixtureComponent> updateObs(std::vector<MixtureComponent> gmm,
 
   int N = 0;
   for (const int n : num_obs) {
-    if (n < 0) {
-      throw std::invalid_argument("num_obs entries must be >= 0");
-    }
-    N += n;
+    N = checked_total(N, n);
   }
 
   for (std::size_t i = 0; i < gmm.size(); ++i) {
-    gmm[i].total_obs += N;
-    gmm[i].component_obs += num_obs[i];
-    if (gmm[i].total_obs > 0) {
-      gmm[i].weight =
-          static_cast<double>(gmm[i].component_obs) / gmm[i].total_obs;
-    }
+    gmm[i].total_obs = checked_total(gmm[i].total_obs, N);
+    set_mass(gmm[i], mass(gmm[i]) + num_obs[i]);
   }
+  renormalize_weights(gmm);
   return gmm;
 }
 
-std::vector<MixtureComponent> pruneMixtureModel(std::vector<MixtureComponent> gmm,
-                                                const std::size_t trunc_level) {
+std::vector<MixtureComponent>
+pruneMixtureModel(std::vector<MixtureComponent> gmm,
+                  const std::size_t trunc_level) {
   if (trunc_level == 0) {
     return {};
   }
@@ -235,72 +239,67 @@ std::vector<MixtureComponent> pruneMixtureModel(std::vector<MixtureComponent> gm
     return gmm;
   }
 
-  std::sort(gmm.begin(), gmm.end(), [](const MixtureComponent &a,
-                                       const MixtureComponent &b) {
-    return a.component_obs > b.component_obs;
-  });
+  std::stable_sort(gmm.begin(), gmm.end(),
+                   [](const MixtureComponent &a, const MixtureComponent &b) {
+                     return mass(a) > mass(b);
+                   });
   gmm.resize(trunc_level);
   renormalize_weights(gmm);
   return gmm;
 }
 
-std::vector<MixtureComponent> mergeMixtureModel(
-    Eigen::Ref<const MatrixXd> data, Eigen::Ref<const MatrixXd> qZ,
-    const std::vector<MixtureComponent> &prior_model,
-    const std::vector<distributions::GaussWish> &curr_model,
-    const distributions::StickBreak &curr_weight, const double alpha,
-    const std::size_t trunc_level) {
+std::vector<MixtureComponent>
+mergeMixtureModel(Eigen::Ref<const MatrixXd> data,
+                  Eigen::Ref<const MatrixXd> qZ,
+                  const std::vector<MixtureComponent> &prior_model,
+                  const std::vector<distributions::GaussWish> &curr_model,
+                  const distributions::StickBreak & /*curr_weight*/,
+                  const double alpha, const std::size_t trunc_level) {
   validate_alpha(alpha);
   if (data.rows() <= 0 || data.cols() <= 0) {
     throw std::invalid_argument("data must be non-empty");
   }
-  if (qZ.rows() != data.rows()) {
-    throw std::invalid_argument("qZ rows must equal data rows");
-  }
-  if (!data.allFinite() || !qZ.allFinite()) {
+  if (data.rows() > std::numeric_limits<int>::max() ||
+      qZ.rows() != data.rows() ||
+      static_cast<std::size_t>(qZ.cols()) != curr_model.size())
+    throw std::invalid_argument("Invalid data or assignment shape for merge");
+  if (!data.allFinite() || !qZ.allFinite())
     throw std::invalid_argument("data/qZ contain NaN or Inf values");
-  }
 
   std::vector<MixtureComponent> current;
-  const Eigen::ArrayXd w = curr_weight.Elogweight().exp();
-  const Index use_k =
-      std::min<Index>(static_cast<Index>(curr_model.size()), qZ.cols());
-  current.reserve(static_cast<std::size_t>(use_k));
-
-  for (Index k = 0; k < use_k; ++k) {
-    const auto &c = curr_model[static_cast<std::size_t>(k)];
-    if (c.getN() < 2.0) {
+  current.reserve(curr_model.size());
+  for (const auto &c : curr_model) {
+    if (c.getmean().size() != data.cols())
+      throw std::invalid_argument("component dimension differs from the batch");
+    if (c.getN() < 2.0)
       continue;
-    }
-    const double wk = (k < w.size()) ? w(k) : 0.0;
-    current.push_back(
-        from_current_component(c, wk, static_cast<int>(data.rows())));
+    current.push_back(from_current_component(c, static_cast<int>(data.rows())));
   }
 
-  if (prior_model.empty()) {
-    auto out = pruneMixtureModel(std::move(current), trunc_level);
-    renormalize_weights(out);
-    return out;
-  }
+  if (prior_model.empty())
+    return pruneMixtureModel(std::move(current), trunc_level);
 
   std::vector<MixtureComponent> out;
   out.reserve(prior_model.size() + current.size());
   std::vector<bool> prior_used(prior_model.size(), false);
   std::vector<bool> curr_used(current.size(), false);
+  const double threshold = equivalence_threshold(data.cols(), alpha);
 
   for (std::size_t i = 0; i < prior_model.size(); ++i) {
     validate_component(prior_model[i]);
+    if (prior_model[i].mean.size() != data.cols())
+      throw std::invalid_argument("prior dimension differs from the batch");
     double best_score = std::numeric_limits<double>::infinity();
     int best_j = -1;
     for (std::size_t j = 0; j < current.size(); ++j) {
       if (curr_used[j]) {
         continue;
       }
-      if (!checkComponentEquivalent(prior_model[i], current[j], alpha)) {
+      if (!checkCovarianceEquivalent(prior_model[i], current[j], alpha)) {
         continue;
       }
       const double score = match_distance(prior_model[i], current[j]);
-      if (score < best_score) {
+      if (score <= threshold && score < best_score) {
         best_score = score;
         best_j = static_cast<int>(j);
       }
@@ -314,14 +313,13 @@ std::vector<MixtureComponent> mergeMixtureModel(
     }
   }
 
-  const int prior_total = std::max(1, prior_model.front().total_obs);
+  const int prior_total = prior_model.front().total_obs;
   for (std::size_t j = 0; j < current.size(); ++j) {
     if (curr_used[j]) {
       continue;
     }
-    auto c = current[j];
-    c.total_obs = prior_total + static_cast<int>(data.rows());
-    c.weight = static_cast<double>(c.component_obs) / c.total_obs;
+    auto c = std::move(current[j]);
+    c.total_obs = checked_total(prior_total, static_cast<int>(data.rows()));
     out.push_back(std::move(c));
   }
 
@@ -330,8 +328,7 @@ std::vector<MixtureComponent> mergeMixtureModel(
       continue;
     }
     auto p = prior_model[i];
-    p.total_obs += static_cast<int>(data.rows());
-    p.weight = static_cast<double>(p.component_obs) / std::max(1, p.total_obs);
+    p.total_obs = checked_total(p.total_obs, static_cast<int>(data.rows()));
     out.push_back(std::move(p));
   }
 
@@ -351,9 +348,7 @@ std::vector<MixtureComponent> mergeMixtureModel(
     }
   }
 
-  out = pruneMixtureModel(std::move(out), trunc_level);
-  renormalize_weights(out);
-  return out;
+  return pruneMixtureModel(std::move(out), trunc_level);
 }
 
 ObservationModel getMixtureComponent(const std::vector<MixtureComponent> &gmm,

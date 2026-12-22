@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Publication-ready plot for VDP clustering outputs."""
+## @file plot_vdp.py
+# @brief Render a publication figure from the example CSVs.
+# @author Watson
+"""Plot VDP assignments and mixture centers."""
 
 from __future__ import annotations
 

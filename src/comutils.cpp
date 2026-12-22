@@ -1,6 +1,11 @@
+/**
+ * @file comutils.cpp
+ * @brief Indexing and ordering for variational cluster splits.
+ * @author Watson
+ */
 #include "comutils.hpp"
 
-#include <algorithm>
+#include <limits>
 #include <stdexcept>
 #include <utility>
 
@@ -10,50 +15,76 @@ using Eigen::ArrayXi;
 using Eigen::MatrixXd;
 using Index = Eigen::Index;
 
-[[nodiscard]] static ArrayXi make_indices(const ArrayXb &mask,
-                                          const bool want_true) {
-  const Index N = mask.size();
-  const Index M = want_true ? mask.count() : N - mask.count();
-
-  ArrayXi idx(M);
-  Index cursor = 0;
-
-  for (Index i = 0; i < N; ++i)
-    if (mask(i) == want_true)
-      idx(cursor++) = i;
-
-  return idx;
+/// @brief Keep the integer row maps representable on 64-bit Eigen builds.
+static void check_size(Index size) {
+  if (size > std::numeric_limits<int>::max())
+    throw std::length_error("row map exceeds integer index range");
 }
 
 void arrfind(const ArrayXb &expression, ArrayXi &indtrue, ArrayXi &indfalse) {
-  indtrue = make_indices(expression, true);
-  indfalse = make_indices(expression, false);
+  check_size(expression.size());
+  const auto count = expression.count();
+  indtrue.resize(count);
+  indfalse.resize(expression.size() - count);
+  Index yes = 0, no = 0;
+  for (int i = 0; i < expression.size(); ++i) {
+    if (expression(i))
+      indtrue(yes++) = i;
+    else
+      indfalse(no++) = i;
+  }
 }
 
-[[nodiscard]] ArrayXi partobs(const MatrixXd &X, const ArrayXb &Xpart,
-                              MatrixXd &Xk) {
+[[nodiscard]] ArrayXi partobs(Eigen::Ref<const MatrixXd> X,
+                              const ArrayXb &Xpart, MatrixXd &Xk) {
   if (Xpart.size() != X.rows())
     throw std::invalid_argument("partobs: Xpart size must equal X.rows()");
 
-  const ArrayXi pidx = make_indices(Xpart, true);
+  check_size(X.rows());
+  ArrayXi pidx(Xpart.count());
+  Index cursor = 0;
+  for (int i = 0; i < Xpart.size(); ++i)
+    if (Xpart(i))
+      pidx(cursor++) = i;
 
-  Xk.resize(pidx.size(), X.cols());
-  for (Index row = 0; row < pidx.size(); ++row)
-    Xk.row(row) = X.row(pidx(row));
-
+  // Column-major gather also permits in-place partitioning into Xk.
+  MatrixXd selected(pidx.size(), X.cols());
+  for (Index col = 0; col < X.cols(); ++col)
+    for (Index row = 0; row < pidx.size(); ++row)
+      selected(row, col) = X(pidx(row), col);
+  Xk = std::move(selected);
   return pidx;
 }
 
-std::vector<MatrixXd> subset_covariances(const std::vector<MatrixXd>& covariance,
-                                       const ArrayXi& map) {
+static std::vector<MatrixXd> select_rows(std::span<const MatrixXd> covariances,
+                                         const ArrayXi &map) {
   std::vector<MatrixXd> selected;
   selected.reserve(static_cast<std::size_t>(map.size()));
-  for (Index row = 0; row < map.size(); ++row) {
-    if (map(row) < 0 || static_cast<std::size_t>(map(row)) >= covariance.size())
-      throw std::out_of_range("covariance subset map contains an invalid row");
-    selected.push_back(covariance[static_cast<std::size_t>(map(row))]);
+  for (const int row : map) {
+    if (row < 0 || static_cast<std::size_t>(row) >= covariances.size())
+      throw std::out_of_range("subset_covariances: invalid observation index");
+    selected.push_back(covariances[static_cast<std::size_t>(row)]);
   }
   return selected;
+}
+
+std::vector<MatrixXd>
+subset_covariances(const std::vector<MatrixXd> &covariances,
+                   const ArrayXi &map) {
+  return select_rows(covariances, map);
+}
+
+std::vector<MatrixXd>
+subset_covariances(std::initializer_list<MatrixXd> covariances,
+                   const ArrayXi &map) {
+  return select_rows(covariances, map);
+}
+
+std::vector<MatrixXd> subset_covariances(std::span<const MatrixXd> covariances,
+                                         const ArrayXi &map) {
+  if (covariances.empty())
+    return {};
+  return select_rows(covariances, map);
 }
 
 [[nodiscard]] MatrixXd auglabels(const Index k, const ArrayXi &map,
@@ -67,19 +98,18 @@ std::vector<MatrixXd> subset_covariances(const std::vector<MatrixXd>& covariance
   if (k < 0 || k >= K)
     throw std::out_of_range("k must index an existing qZ column");
 
-  const ArrayXi split_idx = make_indices(Zsplit, true);
-
-  MatrixXd qZaug = qZ;
-  qZaug.conservativeResize(Eigen::NoChange, K + 1);
+  MatrixXd qZaug(qZ.rows(), K + 1);
+  qZaug.leftCols(K) = qZ;
   qZaug.col(K).setZero();
 
-  const Index k_col = k;
-  for (Index i = 0; i < split_idx.size(); ++i) {
-    const Index row = map(split_idx(i));
+  for (Index i = 0; i < map.size(); ++i) {
+    const Index row = map(i);
     if (row < 0 || row >= qZaug.rows())
       throw std::out_of_range("map contains row index outside qZ");
-    qZaug(row, K) = qZaug(row, k_col);
-    qZaug(row, k_col) = 0.0;
+    if (Zsplit(i)) {
+      qZaug(row, K) = qZ(row, k);
+      qZaug(row, k) = 0.0;
+    }
   }
 
   return qZaug;

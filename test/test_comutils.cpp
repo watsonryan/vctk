@@ -1,3 +1,8 @@
+/**
+ * @file test_comutils.cpp
+ * @brief Tests for indexing and ordering for variational cluster splits.
+ * @author Watson
+ */
 #include <cassert>
 #include <cmath>
 #include <iostream>
@@ -46,6 +51,37 @@ void test_partobs() {
 
   assert(pidx.size() == 2 && pidx(0) == 0 && pidx(1) == 2);
   assert(Xk.rows() == 2 && Xk(0, 0) == 10 && Xk(1, 0) == 30);
+  std::vector<MatrixXd> covariances;
+  for (Index i = 0; i < X.rows(); ++i)
+    covariances.push_back(MatrixXd::Constant(1, 1, X(i, 0)));
+  using Selector = std::vector<MatrixXd> (*)(const std::vector<MatrixXd> &,
+                                            const ArrayXi &);
+  const Selector select = &comutils::subset_covariances;
+  const auto selected = select(covariances, pidx);
+  assert(selected.size() == 2 && selected[1](0, 0) == Xk(1, 0));
+  const std::span<const MatrixXd> points;
+  assert(comutils::subset_covariances(points, pidx).empty());
+  assert(comutils::subset_covariances({}, ArrayXi{}).empty());
+  try {
+    (void)comutils::subset_covariances({}, pidx);
+    throw std::logic_error("accepted missing covariance rows in a braced list");
+  } catch (const std::out_of_range &) {
+  }
+  try {
+    (void)select({}, pidx);
+    throw std::logic_error("accepted missing covariance rows in a vector");
+  } catch (const std::out_of_range &) {
+  }
+  auto inplace = X;
+  const auto in_place_map = comutils::partobs(inplace, mask, inplace);
+  assert((in_place_map == pidx).all() && inplace == Xk);
+  pidx(0) = -1;
+  try {
+    (void)comutils::subset_covariances(covariances, pidx);
+  } catch (const std::out_of_range &) {
+    return;
+  }
+  throw std::logic_error("accepted a negative covariance index");
 }
 
 // ------------------------------------------------------------------

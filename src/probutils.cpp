@@ -1,23 +1,21 @@
 /**
- *  Various statistical helpers
+ * @file probutils.cpp
+ * @brief Statistical reductions, special functions and symmetric matrix
+ * operations.
+ * @author Watson
  */
-
 #include "probutils.hpp"
 
-#include <cassert>
+#include <algorithm>
 #include <cmath>
 #include <limits>
 #include <stdexcept>
-#include <utility>
 
 #include <Eigen/Dense>
 
 namespace probutils {
 
 namespace {
-
-constexpr double kEigConvThresh = 1.0e-8;
-constexpr int kMaxIter = 100;
 
 /* Element‑wise digamma implementation
  * Valid for positive real x.
@@ -44,7 +42,8 @@ inline void throw_if(bool cond, const char *msg) {
     throw std::invalid_argument(msg);
 }
 
-[[nodiscard]] inline auto row_mean(Eigen::Ref<const Eigen::MatrixXd> X) {
+[[nodiscard]] inline Eigen::RowVectorXd
+row_mean(Eigen::Ref<const Eigen::MatrixXd> X) {
   return X.colwise().mean();
 }
 
@@ -53,12 +52,12 @@ inline void throw_if(bool cond, const char *msg) {
 // ─────────────────────────────────────────────────────────────────────────────
 //  Descriptive statistics
 // ─────────────────────────────────────────────────────────────────────────────
-Eigen::RowVectorXd mean(Eigen::Ref<const Eigen::MatrixXd> X) noexcept(false) {
+Eigen::RowVectorXd mean(Eigen::Ref<const Eigen::MatrixXd> X) {
   throw_if(X.rows() == 0, "mean: empty matrix");
   return row_mean(X);
 }
 
-Eigen::RowVectorXd mean(const std::vector<Eigen::MatrixXd> &X) noexcept(false) {
+Eigen::RowVectorXd mean(const std::vector<Eigen::MatrixXd> &X) {
   throw_if(X.empty(), "mean: vector is empty");
 
   const Index D = X.front().cols();
@@ -74,7 +73,7 @@ Eigen::RowVectorXd mean(const std::vector<Eigen::MatrixXd> &X) noexcept(false) {
   return sum / static_cast<double>(Ntotal);
 }
 
-Eigen::RowVectorXd stdev(Eigen::Ref<const Eigen::MatrixXd> X) noexcept(false) {
+Eigen::RowVectorXd stdev(Eigen::Ref<const Eigen::MatrixXd> X) {
   throw_if(X.rows() < 2, "stdev: need at least two observations");
   const auto mu = row_mean(X);
   return ((X.rowwise() - mu).array().square().colwise().sum() /
@@ -82,14 +81,14 @@ Eigen::RowVectorXd stdev(Eigen::Ref<const Eigen::MatrixXd> X) noexcept(false) {
       .sqrt();
 }
 
-Eigen::MatrixXd cov(Eigen::Ref<const Eigen::MatrixXd> X) noexcept(false) {
+Eigen::MatrixXd cov(Eigen::Ref<const Eigen::MatrixXd> X) {
   throw_if(X.rows() < 2, "cov: need at least two observations");
   const auto mu = row_mean(X);
   Eigen::MatrixXd centred = X.rowwise() - mu;
   return (centred.adjoint() * centred) / static_cast<double>(X.rows() - 1);
 }
 
-Eigen::MatrixXd cov(const std::vector<Eigen::MatrixXd> &Xv) noexcept(false) {
+Eigen::MatrixXd cov(const std::vector<Eigen::MatrixXd> &Xv) {
   throw_if(Xv.empty(), "cov: vector is empty");
 
   const Index D = Xv.front().cols();
@@ -119,22 +118,39 @@ Eigen::MatrixXd cov(const std::vector<Eigen::MatrixXd> &Xv) noexcept(false) {
 // ─────────────────────────────────────────────────────────────────────────────
 Eigen::VectorXd mahaldist(Eigen::Ref<const Eigen::MatrixXd> X,
                           Eigen::Ref<const Eigen::RowVectorXd> mu,
-                          Eigen::Ref<const Eigen::MatrixXd> A) noexcept(false) {
+                          Eigen::Ref<const Eigen::MatrixXd> A) {
   throw_if(X.cols() != mu.cols() || X.cols() != A.cols(),
            "mahaldist: incompatible dimensionality");
   throw_if(A.rows() != A.cols(), "mahaldist: A must be square");
 
-  Eigen::LDLT<Eigen::MatrixXd> Aldl(A);
-
-  throw_if((Aldl.vectorD().array() <= 0).any(),
+  const Eigen::LLT<Eigen::MatrixXd> factor(A);
+  throw_if(factor.info() != Eigen::Success || !A.allFinite(),
            "mahaldist: A is not positive definite");
-
-  Eigen::MatrixXd centred = (X.rowwise() - mu).transpose();
-  return ((centred.array() * (Aldl.solve(centred)).array()).colwise().sum())
-      .transpose();
+  return mahaldist_from_cholesky(X, mu, factor.matrixLLT());
 }
 
-Eigen::VectorXd logsumexp(Eigen::Ref<const Eigen::MatrixXd> X) noexcept(false) {
+Eigen::VectorXd
+mahaldist_from_cholesky(Eigen::Ref<const Eigen::MatrixXd> X,
+                        Eigen::Ref<const Eigen::RowVectorXd> mu,
+                        Eigen::Ref<const Eigen::MatrixXd> lower) {
+  throw_if(X.cols() != mu.size() || X.cols() != lower.rows() ||
+               lower.rows() != lower.cols(),
+           "mahaldist_from_cholesky: dimension mismatch");
+  constexpr Index tile_rows = 512;
+  Eigen::VectorXd result(X.rows());
+  Eigen::MatrixXd tile(X.cols(), std::min(tile_rows, X.rows()));
+  for (Index i = 0; i < X.rows(); i += tile_rows) {
+    const Index count = std::min(tile_rows, X.rows() - i);
+    auto white = tile.leftCols(count);
+    white = (X.middleRows(i, count).rowwise() - mu).transpose();
+    lower.triangularView<Eigen::Lower>().solveInPlace(white);
+    result.segment(i, count) = white.colwise().squaredNorm().transpose();
+  }
+  return result;
+}
+
+Eigen::VectorXd logsumexp(Eigen::Ref<const Eigen::MatrixXd> X) {
+  throw_if(X.cols() == 0, "logsumexp: empty row");
   const Eigen::VectorXd mx = X.rowwise().maxCoeff();
   const Eigen::ArrayXd se = (X.colwise() - mx).array().exp().rowwise().sum();
   return mx + se.log().matrix();
@@ -143,42 +159,38 @@ Eigen::VectorXd logsumexp(Eigen::Ref<const Eigen::MatrixXd> X) noexcept(false) {
 // ─────────────────────────────────────────────────────────────────────────────
 //  Linear‑algebra helpers
 // ─────────────────────────────────────────────────────────────────────────────
-double eigpower(Eigen::Ref<const Eigen::MatrixXd> A,
-                Eigen::VectorXd &eigvec) noexcept(false) {
-  throw_if(A.rows() != A.cols(), "eigpower: A must be square");
-
-  if (A.rows() == 1) {
-    eigvec.resize(1);
-    eigvec.setOnes();
-    return A(0, 0);
+double eigpower(Eigen::Ref<const Eigen::MatrixXd> A, Eigen::VectorXd &eigvec) {
+  throw_if(A.rows() == 0 || A.rows() != A.cols() || !A.allFinite(),
+           "eigpower: expected a finite nonempty square matrix");
+  // Single-seed power iteration can completely miss an orthogonal leading axis.
+  const Eigen::SelfAdjointEigenSolver<Eigen::MatrixXd> solver(A);
+  if (solver.info() != Eigen::Success)
+    throw std::runtime_error("eigpower: eigensolver did not converge");
+  Index index;
+  solver.eigenvalues().cwiseAbs().maxCoeff(&index);
+  eigvec = solver.eigenvectors().col(index);
+  // Orient as the historical power iteration did, but retain the true
+  // leading axis even when its projection onto that seed vanishes.
+  double orientation =
+      eigvec.dot(Eigen::VectorXd::LinSpaced(A.rows(), -1., 1.));
+  if (orientation == 0.) {
+    Index pivot;
+    eigvec.cwiseAbs().maxCoeff(&pivot);
+    orientation = eigvec(pivot);
   }
-
-  Eigen::VectorXd v = Eigen::VectorXd::LinSpaced(A.rows(), -1.0, 1.0);
-  double eigval = v.norm();
-  eigvec = v / eigval;
-
-  Eigen::VectorXd prev = eigvec;
-  double delta = std::numeric_limits<double>::infinity();
-
-  for (int iter = 0; iter < kMaxIter && delta > kEigConvThresh; ++iter) {
-    v.noalias() = A * eigvec;
-    eigval = v.norm();
-    if (eigval <= std::numeric_limits<double>::epsilon()) {
-      eigvec = prev;
-      return 0.0;
-    }
-    eigvec = v / eigval;
-    delta = (eigvec - prev).norm();
-    prev = eigvec;
-  }
-  return eigvec.dot(A * eigvec);
+  if (orientation < 0.)
+    eigvec = -eigvec;
+  return solver.eigenvalues()(index);
 }
 
-double logdet(Eigen::Ref<const Eigen::MatrixXd> A) noexcept(false) {
+double logdet(Eigen::Ref<const Eigen::MatrixXd> A) {
   throw_if(A.rows() != A.cols(), "logdet: A must be square");
 
-  Eigen::VectorXd d = A.ldlt().vectorD();
-  throw_if((d.array() <= 0).any(), "logdet: A is not positive definite");
+  const Eigen::LDLT<Eigen::MatrixXd> factor(A);
+  const auto d = factor.vectorD();
+  throw_if(factor.info() != Eigen::Success || !d.allFinite() ||
+               (d.array() <= 0).any(),
+           "logdet: A is not positive definite");
 
   return d.array().log().sum();
 }
@@ -186,11 +198,11 @@ double logdet(Eigen::Ref<const Eigen::MatrixXd> A) noexcept(false) {
 // ─────────────────────────────────────────────────────────────────────────────
 //  Special‑function helpers
 // ─────────────────────────────────────────────────────────────────────────────
-Eigen::MatrixXd mxdigamma(Eigen::Ref<const Eigen::MatrixXd> X) noexcept {
+Eigen::MatrixXd mxdigamma(Eigen::Ref<const Eigen::MatrixXd> X) {
   return X.unaryExpr([](double v) { return digamma_impl(v); });
 }
 
-Eigen::MatrixXd mxlgamma(Eigen::Ref<const Eigen::MatrixXd> X) noexcept {
+Eigen::MatrixXd mxlgamma(Eigen::Ref<const Eigen::MatrixXd> X) {
   return X.unaryExpr([](double v) { return std::lgamma(v); });
 }
 

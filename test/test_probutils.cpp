@@ -1,6 +1,15 @@
+/**
+ * @file test_probutils.cpp
+ * @brief Tests for statistical reductions, special functions and symmetric
+ * matrix operations.
+ * @author Watson
+ */
+#include <algorithm>
 #include <cassert>
 #include <cmath>
 #include <iostream>
+#include <limits>
+#include <numbers>
 #include <stdexcept>
 
 #include <Eigen/Dense>
@@ -96,6 +105,23 @@ void test_eig_helpers() {
   assert(eq(eigval, 3.0));
   assert(eq(eigvec.norm(), 1.0));
 
+  // The previous seed [-1,0,1] never explored an isolated middle axis.
+  MatrixXd diagonal = MatrixXd::Identity(3, 3);
+  diagonal(1, 1) = 100;
+  assert(eq(probutils::eigpower(diagonal, eigvec), 100.0));
+  assert(eq(std::abs(eigvec[1]), 1.0));
+  // Keep the old sign convention when the power seed had a projection.
+  diagonal(0, 0) = 101;
+  assert(eq(probutils::eigpower(diagonal, eigvec), 101.));
+  assert(eq(eigvec[0], -1.));
+  assert(eq(probutils::eigpower(MatrixXd::Constant(1, 1, 4.), eigvec), 4.));
+  assert(eq(eigvec[0], 1.));
+
+  MatrixXd correlated(2, 2);
+  correlated << 2, 1, 1, 2;
+  assert(eq(probutils::eigpower(correlated, eigvec), 3.0));
+  assert((correlated * eigvec - 3 * eigvec).norm() < 1e-12);
+
   double ld = probutils::logdet(M);
   assert(eq(ld, std::log(6.0)));
 
@@ -109,6 +135,28 @@ void test_eig_helpers() {
 // 6. digamma / lgamma helpers
 // -----------------------------------------------------------------------------
 void test_special_functions() {
+  // AEST Decimal100 reference values for low-count components and the
+  // recurrence boundary. Keep the same tolerance as the replay oracle.
+  constexpr double cases[][2] = {{0.1, -10.423754940411076},
+                                 {1.5, 0.03648997397857652},
+                                 {3.6535886171656595, 1.1526605307163877},
+                                 {5.69964765882231, 1.6501222130771867},
+                                 {15.999999999, 2.7410133282629667},
+                                 {16., 2.7410133283274605},
+                                 {16.000000001, 2.741013328391954},
+                                 {1.e6, 13.815510057964191}};
+  for (const auto &[x, expected] : cases) {
+    const double tolerance = 8 * std::numeric_limits<double>::epsilon() *
+                             std::max(1., std::abs(expected));
+    assert(std::abs(probutils::digamma(x) - expected) <= tolerance);
+  }
+  assert(eq(probutils::digamma(1.), -std::numbers::egamma, 5e-15));
+  assert(eq(probutils::digamma(.5),
+            -std::numbers::egamma - 2 * std::numbers::ln2, 5e-15));
+  assert(eq(probutils::digamma(6.), 137. / 60 - std::numbers::egamma, 5e-15));
+  assert(std::isnan(probutils::digamma(0.)));
+  assert(
+      std::isnan(probutils::digamma(std::numeric_limits<double>::infinity())));
   MatrixXd X(2, 2);
   X << 1.0, 2.0, 3.5, 5.0;
 
@@ -123,6 +171,24 @@ void test_special_functions() {
   double psi_x_plus =
       probutils::mxdigamma(MatrixXd::Constant(1, 1, x + 1.0))(0, 0);
   assert(eq(psi_x_plus, psi_x + 1.0 / x, 1e-8));
+}
+
+/// @brief Check the solver and log determinant on a badly scaled positive
+/// matrix.
+void test_ill_conditioned() {
+  MatrixXd a(2, 2);
+  a << 1e-12, 0, 0, 1e12;
+  MatrixXd x(1, 2);
+  x << 1e-6, 1e6;
+  assert(eq(probutils::mahaldist(x, RowVectorXd::Zero(2), a)(0), 2.0));
+  assert(eq(probutils::logdet(a), 0.));
+  a(0, 0) = -1e-12;
+  try {
+    (void)probutils::logdet(a);
+  } catch (const std::invalid_argument &) {
+    return;
+  }
+  throw std::logic_error("accepted an indefinite matrix");
 }
 
 void test_group_stats_validation() {
@@ -153,6 +219,7 @@ int main() {
   test_mahalanobis();
   test_eig_helpers();
   test_special_functions();
+  test_ill_conditioned();
   test_group_stats_validation();
 
   std::cout << "All probutils tests passed ✔️\n";

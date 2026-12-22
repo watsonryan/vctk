@@ -1,9 +1,14 @@
+/**
+ * @file merge_proof_example.cpp
+ * @brief Check a two-batch mixture merge with two overlapping components.
+ * @author Watson
+ */
 #include <Eigen/Core>
 
 #include <cmath>
 #include <limits>
-#include <spdlog/spdlog.h>
 #include <random>
+#include <spdlog/spdlog.h>
 #include <vector>
 
 #include "merge.hpp"
@@ -11,6 +16,7 @@
 
 namespace {
 
+/// @brief Draw seeded bivariate samples around each specified center.
 Eigen::MatrixXd make_batch(const std::vector<Eigen::Vector2d> &means,
                            const int n_per_cluster, const unsigned int seed) {
   const int k = static_cast<int>(means.size());
@@ -20,7 +26,8 @@ Eigen::MatrixXd make_batch(const std::vector<Eigen::Vector2d> &means,
   std::mt19937 rng(seed);
   std::normal_distribution<double> z(0.0, 1.0);
 
-  const Eigen::Matrix2d chol = (Eigen::Matrix2d() << 0.42, 0.08, 0.00, 0.38).finished();
+  const Eigen::Matrix2d chol =
+      (Eigen::Matrix2d() << 0.42, 0.08, 0.00, 0.38).finished();
 
   int row = 0;
   for (int c = 0; c < k; ++c) {
@@ -34,8 +41,10 @@ Eigen::MatrixXd make_batch(const std::vector<Eigen::Vector2d> &means,
   return X;
 }
 
-double min_mean_distance(const vctk::merge::MixtureComponent &a,
-                         const std::vector<vctk::merge::MixtureComponent> &pool) {
+/// @brief Return the smallest Euclidean distance to a reference center.
+double
+min_mean_distance(const vctk::merge::MixtureComponent &a,
+                  const std::vector<vctk::merge::MixtureComponent> &pool) {
   double best = std::numeric_limits<double>::infinity();
   for (const auto &b : pool) {
     best = std::min(best, (a.mean - b.mean).norm());
@@ -45,6 +54,7 @@ double min_mean_distance(const vctk::merge::MixtureComponent &a,
 
 } // namespace
 
+/// @brief Check that matching two old groups leaves one new group.
 int main() {
   try {
     const std::vector<Eigen::Vector2d> batch1_means = {
@@ -61,6 +71,7 @@ int main() {
     const Eigen::MatrixXd X2 = make_batch(batch2_means, 140, 456);
 
     vctk::VbemOptions opts;
+    opts.posterior_policy = vctk::PosteriorPolicy::consistent;
     opts.max_clusters = 8;
     opts.max_vbem_iters = 120;
     opts.split_refine_iters = 15;
@@ -75,9 +86,12 @@ int main() {
     (void)vctk::learnVDP(X1, qZ1, w1, c1, vctk::PRIORVAL, opts);
     (void)vctk::learnVDP(X2, qZ2, w2, c2, vctk::PRIORVAL, opts);
 
-    const auto prior = vctk::merge::mergeMixtureModel(X1, qZ1, {}, c1, w1, 0.05, 16);
-    const auto curr = vctk::merge::mergeMixtureModel(X2, qZ2, {}, c2, w2, 0.05, 16);
-    const auto merged = vctk::merge::mergeMixtureModel(X2, qZ2, prior, c2, w2, 0.05, 16);
+    const auto prior =
+        vctk::merge::mergeMixtureModel(X1, qZ1, {}, c1, w1, 0.05, 16);
+    const auto curr =
+        vctk::merge::mergeMixtureModel(X2, qZ2, {}, c2, w2, 0.05, 16);
+    const auto merged =
+        vctk::merge::mergeMixtureModel(X2, qZ2, prior, c2, w2, 0.05, 16);
 
     int overlap_matches = 0;
     for (const auto &cur : curr) {
@@ -106,8 +120,8 @@ int main() {
                    min_mean_distance(merged[i], prior));
     }
 
-    const bool expected = (prior.size() == 2 && curr.size() == 3 && overlap_matches >= 2 &&
-                           merged.size() == 3);
+    const bool expected = (prior.size() == 2 && curr.size() == 3 &&
+                           overlap_matches >= 2 && merged.size() == 3);
     spdlog::info("Expected behavior (2 + 3 with 2 overlaps -> 3 merged): {}",
                  expected ? "PASS" : "CHECK");
     return expected ? 0 : 1;

@@ -1,3 +1,8 @@
+/**
+ * @file test_vctk_c.cpp
+ * @brief Check C labels, error messages and invalid option handling.
+ * @author Watson
+ */
 #include <cassert>
 #include <cstring>
 #include <iostream>
@@ -8,6 +13,7 @@
 
 namespace {
 
+/// @brief Fit row-major observations with caller-owned output buffers.
 void test_c_api_success() {
   const int n = 8;
   const int d = 2;
@@ -16,7 +22,8 @@ void test_c_api_success() {
       2.0,  2.1,  1.9,  2.2,  2.3,  1.8,  2.1,  1.7,
   };
 
-  vctk_vbem_options_c opts{};
+  auto opts = vctk_default_options();
+  assert(opts.max_vbem_iters == -1);
   opts.max_vbem_iters = 60;
   opts.split_refine_iters = 10;
   opts.max_clusters = 4;
@@ -51,6 +58,7 @@ void test_c_api_success() {
   }
 }
 
+/// @brief Verify status codes and failure messages from the C entry point.
 void test_c_api_error_translation() {
   const int n = 2;
   const int d = 2;
@@ -83,6 +91,7 @@ void test_c_api_error_translation() {
 
 } // namespace
 
+/// @brief Run cross-language status and output checks.
 int main() {
   test_c_api_success();
   test_c_api_error_translation();

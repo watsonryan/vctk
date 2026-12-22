@@ -1,3 +1,9 @@
+/**
+ * @file vctk_c.cpp
+ * @brief Translate row-major C input and solver failures at the language
+ * boundary.
+ * @author Watson
+ */
 #include "vctk_c.h"
 
 #include <algorithm>
@@ -11,12 +17,11 @@
 
 #include <Eigen/Core>
 
-#include <spdlog/spdlog.h>
-
 #include "vctk.hpp"
 
 namespace {
 
+/// @brief Write a bounded diagnostic including a trailing NUL when space allows.
 void write_error(char *out, const int cap, const char *msg) {
   if (out == nullptr || cap <= 0) {
     return;
@@ -26,6 +31,7 @@ void write_error(char *out, const int cap, const char *msg) {
   out[n] = '\0';
 }
 
+/// @brief Reset the optional output buffer before fitting.
 void clear_error(char *out, const int cap) {
   if (out != nullptr && cap > 0) {
     out[0] = '\0';
@@ -38,30 +44,42 @@ int run_with_status(char *error_message_out, const int error_message_capacity,
   try {
     return std::invoke(std::forward<Fn>(fn));
   } catch (const std::invalid_argument &e) {
-    spdlog::error("vctk_c invalid argument: {}", e.what());
     write_error(error_message_out, error_message_capacity, e.what());
     return VCTK_STATUS_INVALID_ARGUMENT;
   } catch (const vctk::RuntimeError &e) {
-    spdlog::error("vctk_c runtime error: {}", e.what());
     write_error(error_message_out, error_message_capacity, e.what());
     return VCTK_STATUS_RUNTIME_ERROR;
   } catch (const std::runtime_error &e) {
-    spdlog::error("vctk_c runtime error: {}", e.what());
     write_error(error_message_out, error_message_capacity, e.what());
     return VCTK_STATUS_RUNTIME_ERROR;
   } catch (const std::exception &e) {
-    spdlog::error("vctk_c unknown std::exception: {}", e.what());
     write_error(error_message_out, error_message_capacity, e.what());
     return VCTK_STATUS_UNKNOWN_ERROR;
   } catch (...) {
     constexpr const char *kMsg = "unknown exception";
-    spdlog::error("vctk_c unknown exception");
     write_error(error_message_out, error_message_capacity, kMsg);
     return VCTK_STATUS_UNKNOWN_ERROR;
   }
 }
 
 } // namespace
+
+vctk_vbem_options_c vctk_default_options(void) {
+  const vctk::VbemOptions o;
+  return {o.max_vbem_iters,
+          o.split_refine_iters,
+          o.max_clusters,
+          o.n_threads,
+          o.min_split_cluster_obs,
+          o.min_split_partition_obs,
+          o.converge,
+          o.fenergy_delta,
+          o.zero_cutoff,
+          o.prune_zero_cutoff,
+          o.min_split_improvement,
+          o.deterministic,
+          o.sparse};
+}
 
 int vctk_learn_vdp_labels(const double *x_row_major, const int n, const int d,
                           const vctk_vbem_options_c *opts, int *labels_out,
@@ -104,9 +122,9 @@ int vctk_learn_vdp_labels(const double *x_row_major, const int n, const int d,
     cpp_opts.zero_cutoff = opts->zero_cutoff;
     cpp_opts.prune_zero_cutoff =
         (opts->prune_zero_cutoff > 0.0) ? opts->prune_zero_cutoff : 0.1;
-    cpp_opts.min_split_improvement =
-        (opts->min_split_improvement >= 0.0) ? opts->min_split_improvement
-                                             : 1.0e-5;
+    cpp_opts.min_split_improvement = (opts->min_split_improvement >= 0.0)
+                                         ? opts->min_split_improvement
+                                         : 1.0e-5;
     cpp_opts.deterministic = (opts->deterministic != 0);
     cpp_opts.sparse = (opts->sparse != 0);
 
@@ -114,8 +132,8 @@ int vctk_learn_vdp_labels(const double *x_row_major, const int n, const int d,
     distributions::StickBreak weights;
     std::vector<distributions::GaussWish> clusters;
 
-    const double F = vctk::learnVDP(X, qZ, weights, clusters, vctk::PRIORVAL,
-                                    cpp_opts);
+    const double F =
+        vctk::learnVDP(X, qZ, weights, clusters, vctk::PRIORVAL, cpp_opts);
 
     for (int i = 0; i < n; ++i) {
       Eigen::Index idx = 0;

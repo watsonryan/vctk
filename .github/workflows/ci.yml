@@ -1,0 +1,82 @@
+## @file ci.yml
+# @brief Check serial, parallel and instrumented builds including installed consumers.
+# @author Watson
+name: C++23
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  numerical:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            preset: linux-release
+            cxx: g++-13
+            dependencies: SYSTEM
+          - os: ubuntu-24.04
+            preset: linux-openmp
+            cxx: g++-13
+            dependencies: FETCH
+          - os: ubuntu-24.04
+            preset: linux-sanitize
+            cxx: clang++-18
+            dependencies: SYSTEM
+          - os: macos-15
+            preset: macos-release
+            cxx: clang++
+            dependencies: FETCH
+          - os: macos-15
+            preset: macos-openmp
+            cxx: clang++
+            dependencies: FETCH
+    runs-on: ${{ matrix.os }}
+    name: ${{ matrix.preset }} (${{ matrix.cxx }})
+    env:
+      CXX: ${{ matrix.cxx }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Linux prerequisites
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build libeigen3-dev doxygen
+          if [[ "$CXX" = clang++-18 ]]; then
+            sudo apt-get install -y clang-18 libc++-18-dev libc++abi-18-dev libclang-rt-18-dev
+            echo "CC=clang-18" >> "$GITHUB_ENV"
+            echo "CXXFLAGS=-stdlib=libc++" >> "$GITHUB_ENV"
+          fi
+          if [[ "${{ matrix.preset }}" = linux-release ]]; then
+            sudo apt-get install -y python3-dev python3-numpy pybind11-dev
+          fi
+      - name: Install macOS prerequisites
+        if: runner.os == 'macOS'
+        run: |
+          command -v ninja || brew install ninja
+          if [[ "${{ matrix.preset }}" = macos-openmp ]]; then
+            brew list --versions libomp || brew install libomp
+            echo "OpenMP_ROOT=$(brew --prefix libomp)" >> "$GITHUB_ENV"
+          fi
+      - name: Configure
+        run: |
+          extras=()
+          if [[ "${{ matrix.preset }}" = linux-release ]]; then
+            extras+=(-DVCTK_BUILD_PYTHON=ON -DPython_EXECUTABLE=/usr/bin/python3)
+          fi
+          cmake --preset ${{ matrix.preset }} \
+            "${extras[@]}" \
+            -DVCTK_DEPENDENCIES=${{ matrix.dependencies }} \
+            -DVCTK_BUILD_BENCHMARKS=${{ matrix.dependencies == 'FETCH' && 'ON' || 'OFF' }} \
+            -DVCTK_BUILD_EXAMPLES=${{ matrix.dependencies == 'FETCH' && 'ON' || 'OFF' }} \
+            -DVCTK_BUILD_DOCS=${{ matrix.preset == 'linux-release' && 'ON' || 'OFF' }}
+      - name: Compile and test
+        run: |
+          cmake --build --preset build-${{ matrix.preset }} --parallel 2
+          ctest --preset test-${{ matrix.preset }} --no-tests=error
+      - name: Check the public reference
+        if: matrix.preset == 'linux-release'
+        run: cmake --build --preset build-linux-release --target vctk_docs

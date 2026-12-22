@@ -2,92 +2,111 @@
   "version": 6,
   "cmakeMinimumRequired": {
     "major": 3,
-    "minor": 22,
+    "minor": 25,
     "patch": 0
   },
   "configurePresets": [
     {
-      "name": "macos-base",
+      "name": "base",
       "hidden": true,
       "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/${presetName}",
+      "cacheVariables": {
+        "VCTK_BUILD_TESTS": true,
+        "VCTK_WARNINGS_AS_ERRORS": true,
+        "CMAKE_EXPORT_COMPILE_COMMANDS": true
+      }
+    },
+    {
+      "name": "macos-base",
+      "hidden": true,
+      "inherits": "base",
       "condition": {
         "type": "equals",
         "lhs": "${hostSystemName}",
         "rhs": "Darwin"
-      },
-      "cacheVariables": {
-        "VCTK_BUILD_TESTS": "ON"
       }
     },
     {
       "name": "macos-debug",
       "inherits": "macos-base",
-      "binaryDir": "${sourceDir}/build/macos-debug",
       "cacheVariables": {
-        "CMAKE_BUILD_TYPE": "Debug"
+        "CMAKE_BUILD_TYPE": "Debug",
+        "VCTK_USE_OPENMP": false,
+        "VCTK_ENABLE_SANITIZERS": false
       }
     },
     {
       "name": "macos-release",
       "inherits": "macos-base",
-      "binaryDir": "${sourceDir}/build/macos-release",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Release",
-        "Eigen3_SOURCE_DIR": "${sourceDir}/build/macos-debug/_deps/eigen3-src"
+        "VCTK_USE_OPENMP": false,
+        "VCTK_ENABLE_SANITIZERS": false
       }
     },
     {
       "name": "macos-sanitize",
       "inherits": "macos-base",
-      "binaryDir": "${sourceDir}/build/macos-sanitize",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Debug",
-        "CMAKE_CXX_FLAGS_DEBUG": "-O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined",
-        "CMAKE_EXE_LINKER_FLAGS_DEBUG": "-fsanitize=address,undefined",
-        "CMAKE_SHARED_LINKER_FLAGS_DEBUG": "-fsanitize=address,undefined",
-        "Eigen3_SOURCE_DIR": "${sourceDir}/build/macos-debug/_deps/eigen3-src"
+        "VCTK_USE_OPENMP": false,
+        "VCTK_ENABLE_SANITIZERS": true
+      }
+    },
+    {
+      "name": "macos-openmp",
+      "inherits": "macos-base",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "VCTK_USE_OPENMP": true,
+        "VCTK_ENABLE_SANITIZERS": false
       }
     },
     {
       "name": "linux-base",
       "hidden": true,
-      "generator": "Ninja",
+      "inherits": "base",
       "condition": {
         "type": "equals",
         "lhs": "${hostSystemName}",
         "rhs": "Linux"
-      },
-      "cacheVariables": {
-        "VCTK_BUILD_TESTS": "ON"
       }
     },
     {
       "name": "linux-debug",
       "inherits": "linux-base",
-      "binaryDir": "${sourceDir}/build/linux-debug",
       "cacheVariables": {
-        "CMAKE_BUILD_TYPE": "Debug"
+        "CMAKE_BUILD_TYPE": "Debug",
+        "VCTK_USE_OPENMP": false,
+        "VCTK_ENABLE_SANITIZERS": false
       }
     },
     {
       "name": "linux-release",
       "inherits": "linux-base",
-      "binaryDir": "${sourceDir}/build/linux-release",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Release",
-        "Eigen3_SOURCE_DIR": "${sourceDir}/build/linux-debug/_deps/eigen3-src"
+        "VCTK_USE_OPENMP": false,
+        "VCTK_ENABLE_SANITIZERS": false
       }
     },
     {
       "name": "linux-sanitize",
       "inherits": "linux-base",
-      "binaryDir": "${sourceDir}/build/linux-sanitize",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Debug",
-        "CMAKE_CXX_FLAGS_DEBUG": "-O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined",
-        "CMAKE_EXE_LINKER_FLAGS_DEBUG": "-fsanitize=address,undefined",
-        "CMAKE_SHARED_LINKER_FLAGS_DEBUG": "-fsanitize=address,undefined",
-        "Eigen3_SOURCE_DIR": "${sourceDir}/build/linux-debug/_deps/eigen3-src"
+        "VCTK_USE_OPENMP": false,
+        "VCTK_ENABLE_SANITIZERS": true
+      }
+    },
+    {
+      "name": "linux-openmp",
+      "inherits": "linux-base",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "VCTK_USE_OPENMP": true,
+        "VCTK_ENABLE_SANITIZERS": false
       }
     }
   ],
@@ -115,6 +134,14 @@
     {
       "name": "build-linux-sanitize",
       "configurePreset": "linux-sanitize"
+    },
+    {
+      "name": "build-macos-openmp",
+      "configurePreset": "macos-openmp"
+    },
+    {
+      "name": "build-linux-openmp",
+      "configurePreset": "linux-openmp"
     }
   ],
   "testPresets": [
@@ -156,6 +183,20 @@
     {
       "name": "test-linux-sanitize",
       "configurePreset": "linux-sanitize",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "test-macos-openmp",
+      "configurePreset": "macos-openmp",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "test-linux-openmp",
+      "configurePreset": "linux-openmp",
       "output": {
         "outputOnFailure": true
       }

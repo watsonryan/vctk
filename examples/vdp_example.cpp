@@ -1,3 +1,9 @@
+/**
+ * @file vdp_example.cpp
+ * @brief Fit two synthetic batches and export assignments and centers for
+ * plotting.
+ * @author Watson
+ */
 #include <Eigen/Core>
 
 #include <algorithm>
@@ -5,6 +11,8 @@
 #include <filesystem>
 #include <fmt/format.h>
 #include <fstream>
+#include <iomanip>
+#include <limits>
 #include <random>
 #include <spdlog/spdlog.h>
 #include <stdexcept>
@@ -15,6 +23,7 @@
 
 namespace {
 
+/// @brief Create a reproducible calibration batch from three Gaussian groups.
 Eigen::MatrixXd make_data() {
   constexpr int n_per_cluster = 100;
   constexpr int d = 2;
@@ -50,6 +59,7 @@ Eigen::MatrixXd make_data() {
   return X;
 }
 
+/// @brief Draw a second batch with a small shift in every center.
 Eigen::MatrixXd make_data_batch2() {
   constexpr int n_per_cluster = 100;
   constexpr int d = 2;
@@ -86,12 +96,14 @@ Eigen::MatrixXd make_data_batch2() {
   return X;
 }
 
-void write_points_csv(const std::filesystem::path &path, const Eigen::MatrixXd &X,
-                      const Eigen::MatrixXd &qZ) {
+/// @brief Export the winning component and its probability for each point.
+void write_points_csv(const std::filesystem::path &path,
+                      const Eigen::MatrixXd &X, const Eigen::MatrixXd &qZ) {
   std::ofstream out(path);
+  out << std::setprecision(std::numeric_limits<double>::max_digits10);
   if (!out)
-    throw std::runtime_error(
-        fmt::format("failed to open points CSV for writing: {}", path.string()));
+    throw std::runtime_error(fmt::format(
+        "failed to open points CSV for writing: {}", path.string()));
 
   out << "x,y,cluster,max_prob\n";
   for (Eigen::Index i = 0; i < X.rows(); ++i) {
@@ -101,15 +113,17 @@ void write_points_csv(const std::filesystem::path &path, const Eigen::MatrixXd &
   }
 }
 
+/// @brief Export posterior means and normalized assignment masses.
 void write_centers_csv(const std::filesystem::path &path,
                        const std::vector<distributions::GaussWish> &clusters,
                        const distributions::StickBreak &weights) {
   std::ofstream out(path);
+  out << std::setprecision(std::numeric_limits<double>::max_digits10);
   if (!out)
-    throw std::runtime_error(
-        fmt::format("failed to open centers CSV for writing: {}", path.string()));
+    throw std::runtime_error(fmt::format(
+        "failed to open centers CSV for writing: {}", path.string()));
 
-  const Eigen::ArrayXd w = weights.Elogweight().exp();
+  const Eigen::ArrayXd w = weights.getNk() / weights.getNk().sum();
 
   out << "cluster,mean_x,mean_y,weight\n";
   for (std::size_t k = 0; k < clusters.size(); ++k) {
@@ -119,10 +133,12 @@ void write_centers_csv(const std::filesystem::path &path,
   }
 }
 
+/// @brief Export the merged centers and their normalized weights.
 void write_merged_centers_csv(
     const std::filesystem::path &path,
     const std::vector<vctk::merge::MixtureComponent> &gmm) {
   std::ofstream out(path);
+  out << std::setprecision(std::numeric_limits<double>::max_digits10);
   if (!out)
     throw std::runtime_error(fmt::format(
         "failed to open merged centers CSV for writing: {}", path.string()));
@@ -136,6 +152,7 @@ void write_merged_centers_csv(
 
 } // namespace
 
+/// @brief Fit two batches, merge the results and write the plot inputs.
 int main() {
   try {
     const Eigen::MatrixXd X1 = make_data();
@@ -149,14 +166,15 @@ int main() {
     std::vector<distributions::GaussWish> clusters2;
 
     vctk::VbemOptions opts;
+    opts.posterior_policy = vctk::PosteriorPolicy::consistent;
     opts.max_clusters = 10;
     opts.max_vbem_iters = 100;
     opts.split_refine_iters = 20;
 
     const double F1 =
         vctk::learnVDP(X1, qZ1, weights1, clusters1, vctk::PRIORVAL, opts);
-    const auto prior = vctk::merge::mergeMixtureModel(
-        X1, qZ1, {}, clusters1, weights1, 0.05, 32);
+    const auto prior = vctk::merge::mergeMixtureModel(X1, qZ1, {}, clusters1,
+                                                      weights1, 0.05, 32);
 
     const double F2 =
         vctk::learnVDP(X2, qZ2, weights2, clusters2, vctk::PRIORVAL, opts);
