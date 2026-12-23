@@ -50,7 +50,8 @@ enum class PosteriorPolicy {
 /// @brief Floating-point and split kernels used by batch inference.
 enum class Arithmetic {
   stable, ///< Centered scatter and direct stick tails.
-  historical_vdp ///< Serial dense VDP on unweighted exact observations.
+  historical_vdp, ///< Serial dense VDP on unweighted exact observations.
+  stable_projected ///< Stable full Gaussians with observation-oriented splits.
 };
 
 /// @brief Controls shared by the four fit functions. Defaults to consistent

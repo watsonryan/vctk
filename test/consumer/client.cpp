@@ -20,6 +20,7 @@ bool check_uncertain_fit(const Eigen::MatrixXd &x) {
   std::vector<Eigen::MatrixXd> cov(x.rows(),
                                    Eigen::MatrixXd::Constant(1, 1, .2));
   vctk::FitOptions options;
+  options.arithmetic = vctk::Arithmetic::stable_projected;
   options.max_components = 1;
   bool captured = false;
   options.posterior_callback = [&](const vctk::PosteriorSnapshot &s) {

@@ -153,6 +153,35 @@ Gaussian model are supported. Synchronize writes to an online accumulator.
 Record compiler, Eigen version and execution settings. Expect small
 floating-point differences across builds, especially near a split threshold.
 
+## Orienting full Gaussian splits
+
+The default principal-axis sign uses a seed tied to column position.
+Permuting features can exchange the two children. In VDP one child keeps
+the existing stick and the other receives the new stick, so this exchange
+can change later split decisions and cluster membership.
+
+For experiments that permute features, select the following C++ policy.
+
+```cpp
+vctk::FitOptions options;
+options.arithmetic = vctk::Arithmetic::stable_projected;
+auto result = vctk::fit_vdp(observations, options);
+```
+
+For each trial, project the candidate rows about the posterior mean onto
+the leading axis. The row with the largest absolute projection anchors
+the first child. Exact ties use the first such row. Zero projections join
+that child. This rule applies to the initial partition before local
+refinement. It preserves the input units and the stable covariance and
+weight updates. Both posterior policies work with VDP and BGMM.
+DGMM and BEMM reject this setting.
+
+Keep row order fixed. A repeated leading eigenvalue can change the axis
+itself, and roundoff can affect close ties or acceptance thresholds.
+This policy does not guarantee bitwise agreement across permutations.
+Record the policy with the experiment since it can change the fitted
+model even in the original feature order.
+
 ## Replaying serial VDP fits
 
 Version 0.3.1 exposes the arithmetic used by the archived serial Gaussian

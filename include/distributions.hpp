@@ -208,6 +208,11 @@ public:
   Eloglike(Eigen::Ref<const Eigen::MatrixXd> X) const override;
   [[nodiscard]] ArrayXb
   splitobs(Eigen::Ref<const Eigen::MatrixXd> X) const override;
+  /// @brief Signed projections onto the leading axis about the posterior mean.
+  /// @param X Observations in rows with the component's feature dimension.
+  /// @return One projection per row, oriented by the legacy coordinate seed.
+  [[nodiscard]] Eigen::VectorXd
+  split_projections(Eigen::Ref<const Eigen::MatrixXd> X) const;
   [[nodiscard]] double fenergy() const override;
 
   /// @brief Posterior mean of the Gaussian location.
