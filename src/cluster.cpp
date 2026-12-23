@@ -61,7 +61,9 @@ void validate(const Batch &data, const MatrixXd *initial,
         !data.weights.empty() || !data.covariance.empty())
       throw std::invalid_argument(
           "Historical VDP requires serial dense unweighted exact data");
-  } else if (opts.arithmetic != Arithmetic::stable) {
+  } else if (opts.arithmetic != Arithmetic::stable &&
+             !(std::same_as<C, distributions::GaussWish> &&
+               opts.arithmetic == Arithmetic::stable_projected)) {
     throw std::invalid_argument("Unsupported arithmetic policy");
   }
   const auto &x = data.x;

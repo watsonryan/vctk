@@ -173,7 +173,51 @@ void test_diagonal_export() {
 }
 
 /// @brief Run the analytical single-component cases and fit regressions.
+/// @brief Column swaps reverse the coordinate seed on this axis. The point
+/// with the largest absolute projection must stay in the first child.
+void test_projected_split() {
+  MatrixXd x = MatrixXd::Zero(96, 2);
+  x.col(0).head(32).setConstant(-12.);
+  x.col(0).tail(64).setConstant(6.);
+  const MatrixXd swapped = x.rowwise().reverse();
+  vctk::FitOptions options;
+  options.execution = vctk::Execution::serial;
+  options.max_components = 2;
+  const auto legacy = vctk::fit_vdp(swapped, options);
+  assert(legacy && legacy->model.size() == 2);
+  assert(legacy->model.means()(0, 1) > 0.);
+  options.arithmetic = vctk::Arithmetic::stable_projected;
+  assert(!vctk::fit_dgmm(x, options));
+  assert(!vctk::fit_bemm(x.cwiseAbs(), options));
+  // Equal absolute projections select the earliest row in the subset.
+  MatrixXd tied = MatrixXd::Zero(96, 2);
+  tied.col(0).head(48).setConstant(8.);
+  tied.col(0).tail(48).setConstant(-8.);
+  const auto positive = vctk::fit_vdp(tied, options);
+  const auto negative = vctk::fit_vdp(-tied, options);
+  assert(positive && positive->model.size() == 2);
+  assert(negative && negative->model.size() == 2);
+  assert(positive->model.means()(0, 0) > 0.);
+  assert(negative->model.means()(0, 0) < 0.);
+  for (auto policy : {vctk::PosteriorPolicy::terminal,
+                      vctk::PosteriorPolicy::consistent}) {
+    options.posterior_policy = policy;
+    for (auto fit : {vctk::fit_vdp, vctk::fit_bgmm}) {
+      const auto a = fit(x, options, {});
+      const auto b = fit(swapped, options, {});
+      assert(a && b && a->model.size() == 2 && b->model.size() == 2);
+      assert(a->model.means()(0, 0) < 0.);
+      assert(a->responsibilities.isApprox(b->responsibilities));
+      assert(a->model.means().isApprox(b->model.means().rowwise().reverse()));
+      for (int k = 0; k < 2; ++k)
+        assert(a->model.covariances()[k].isApprox(
+            b->model.covariances()[k].reverse()));
+    }
+  }
+}
+
 int main() {
+  test_projected_split();
   test_reporting();
   test_observer_errors();
   test_diagonal_export();

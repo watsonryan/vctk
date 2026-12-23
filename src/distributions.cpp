@@ -417,12 +417,17 @@ Eigen::VectorXd GaussWish::eloglike_validated(
 }
 
 ArrayXb GaussWish::splitobs(Eigen::Ref<const Eigen::MatrixXd> X) const {
+  return split_projections(X).array() >= 0;
+}
+
+Eigen::VectorXd
+GaussWish::split_projections(Eigen::Ref<const Eigen::MatrixXd> X) const {
   if (X.cols() != static_cast<Index>(D_))
     throw std::invalid_argument("GaussWish::splitobs: dimension mismatch");
 
   Eigen::VectorXd eigvec;
   (void)eigpower(iW_, eigvec); // principal eigenvector
-  return (((X.rowwise() - m_) * eigvec).array()) >= 0;
+  return (X.rowwise() - m_) * eigvec;
 }
 
 double GaussWish::fenergy() const {

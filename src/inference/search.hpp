@@ -91,7 +91,21 @@ bool split(const Batch &data, MatrixXd &q, const W &weights,
       for (auto i : map)
         mass.push_back(data.mass(i));
     }
-    const auto side = [&] {
+    const auto side = [&]() -> distributions::ArrayXb {
+      if constexpr (std::same_as<C, distributions::GaussWish>) {
+        if (o.arithmetic == Arithmetic::stable_projected) {
+          // The two children have different stick positions. Anchor the
+          // retained child to an observation before classifying exact zeros.
+          const auto projection = c[k].split_projections(subset);
+          if (!projection.allFinite())
+            throw std::runtime_error("Nonfinite split projection");
+          Index anchor;
+          projection.cwiseAbs().maxCoeff(&anchor);
+          if (projection(anchor) < 0.)
+            return projection.array() <= 0.;
+          return projection.array() >= 0.;
+        }
+      }
       if constexpr (std::same_as<C, distributions::ExpGamma>)
         return c[k].splitobs(subset, mass);
       else
